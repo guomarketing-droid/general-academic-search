@@ -1,0 +1,36 @@
+# Search results and downloads
+search-results/
+downloads/
+
+# Environment variables
+.env
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Temporary files
+*.tmp
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Last search state
+.last-search-results.json
+search-progress-*.json
+results.csv
+results.bib
+
+# Test outputs
+test-output/
