@@ -22,7 +22,8 @@ def load_env():
             for line in f:
                 if line.startswith('BAIDU_API_KEY='):
                     os.environ['BAIDU_API_KEY'] = line.strip().split('=', 1)[1]
-                    break
+                elif line.startswith('WANFANG_APP_KEY='):
+                    os.environ['WANFANG_APP_KEY'] = line.strip().split('=', 1)[1]
 
 def run_python_script(script_name, *args, timeout=60):
     script_path = SCRIPTS_DIR / script_name
@@ -48,6 +49,35 @@ def search_baidu_100(query):
             break
         time.sleep(0.3)
     print(f"   ✅ 百度学术: {len(papers)} 篇")
+    return papers
+
+def search_wanfang_zh(query, need):
+    """万方数据中文检索（需 WANFANG_APP_KEY，未配置时自动跳过）"""
+    if need <= 0:
+        return []
+    if not os.getenv('WANFANG_APP_KEY'):
+        print("   ⏭️ 万方源未配置 WANFANG_APP_KEY，跳过（获取：https://ai.wfdata.com/）")
+        return []
+    print(f"⏳ 万方数据补充 {need} 篇...")
+    papers = []
+    # 万方官方建议 rows≤50，分页拉取
+    start = 0
+    while len(papers) < need:
+        want = min(50, need - len(papers))
+        batch = run_python_script(
+            "search-wanfang.py",
+            "--query", query,
+            "--rows", str(want),
+            "--start", str(start),
+            "--json",
+            timeout=60
+        )
+        papers.extend(batch)
+        if len(batch) < want:
+            break  # 无更多结果
+        start += len(batch)
+        time.sleep(0.3)
+    print(f"   ✅ 万方数据: {len(papers)} 篇")
     return papers
 
 def search_crossref_zh(query, need):
@@ -283,12 +313,18 @@ def search_more_zh(query, existing_zh, target_total=200):
         return []
     
     print(f"\n📖 继续搜索中文文献（当前{current}篇，目标{target_total}篇）:")
-    
-    # 从第10页开始继续搜索
+
+    # 先用万方深页补充（覆盖学位论文，与百度学术互补）
+    existing_titles = {p['title'] for p in existing_zh}
     papers = []
+    wanfang_papers = search_wanfang_zh(query, need)
+    papers.extend([p for p in wanfang_papers if p['title'] not in existing_titles])
+    existing_titles.update(p['title'] for p in papers)
+
+    # 再从百度第10页继续翻页
     start_page = 10
     max_pages = 20
-    
+
     for page in range(start_page, max_pages):
         if len(papers) >= need:
             break
@@ -300,12 +336,12 @@ def search_more_zh(query, existing_zh, target_total=200):
             timeout=30
         )
         # 去重
-        existing_titles = {p['title'] for p in existing_zh}
         new_papers = [p for p in result if p['title'] not in existing_titles]
         papers.extend(new_papers)
+        existing_titles.update(p['title'] for p in new_papers)
         print(f"   第{page}页: +{len(new_papers)} 篇新文献")
         time.sleep(0.3)
-    
+
     print(f"   ✅ 新增中文: {len(papers)} 篇")
     return papers
 
@@ -395,9 +431,16 @@ def main():
         print("📚 中文关键词策略: 100篇中文 + 100篇英文")
         print()
         
-        # 中文部分
+        # 中文部分：百度 → 万方 → Crossref
         print("📖 中文文献（目标100篇）:")
         zh_papers = search_baidu_100(query)
+        if len(zh_papers) < 100:
+            need = 100 - len(zh_papers)
+            wanfang_papers = search_wanfang_zh(query, need)
+            # 去重合并
+            existing_titles = {p['title'] for p in zh_papers}
+            wanfang_papers = [p for p in wanfang_papers if p['title'] not in existing_titles]
+            zh_papers = zh_papers + wanfang_papers
         if len(zh_papers) < 100:
             need = 100 - len(zh_papers)
             crossref_papers = search_crossref_zh(query, need)
