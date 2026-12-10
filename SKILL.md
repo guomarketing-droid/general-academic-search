@@ -1,9 +1,9 @@
 ---
-name: multi-academic-search
+name: general-academic-search
 description: 多源学术文献搜索技能，整合万方数据、PubMed、百度学术、Crossref、Semantic Scholar、arXiv、OpenAlex 七大搜索源，双模式自动切换（医学 pharma=PubMed循证分维度+万方中文主力；全科 general=OpenAlex主力+全学科覆盖）。中文关键词自动 LLM 翻译成英文检索词。检索完成自动导出 CSV/xlsx/BibTeX/GB-T 7714/RIS 五种格式。医学、财务、市场营销等任何专业可用。
 ---
 
-# Multi-Academic-Search 多源学术搜索（v2.0）
+# general-academic-search 多源学术搜索（v2.2：十级OA下载+智能引导+查询报告）
 
 ## 概述
 
@@ -110,6 +110,42 @@ OPENALEX_EMAIL=xxx     # 可选，OpenAlex 进入 polite pool
 pip install requests openpyxl   # openpyxl 可选（xlsx 导出）
 ```
 
+## 全文下载（十级 OA 决策树）
+
+```bash
+python scripts/download.py --doi "10.1038/s41591-025-03671-1"          # 单篇
+python scripts/download.py --file search-results/xxx.json --limit 20   # 从检索结果批量
+python scripts/download.py --pmid 40159279                             # PMID 自动解析
+```
+
+十级渠道按优先级找到即停：ArXiv直链 → Unpaywall（closed 提前终止标付费）→ CORE → OpenAlex → Semantic Scholar → Crossref → DOI.org → Europe PMC → bioRxiv/medRxiv（CDP 浏览器需服务器，跳过）。全部免费合法渠道，不消耗任何付费配额。
+
+五态标记：`[全文:已获取 ✓]` / `[全文:在线 📖]` / `[全文:付费 💰]` / `[全文:手动 🔍]` / `[全文:未尝试 -]`，附出版商排障表与下载台账 JSON。
+
+## 万方 APPKEY 智能引导注册
+
+用户未配置万方 key 时，AI 按此流程引导（注册须用户在官网完成手机号验证，其余全自动）：
+
+```bash
+python scripts/setup-wanfang.py --guide        # 展示图文步骤卡 + 自动打开官网
+python scripts/setup-wanfang.py --key <APPKEY> # 写入 .env（自动处理换行坑）+ 立即验证
+python scripts/setup-wanfang.py --check        # 体检现有 key
+```
+
+未配置时 skill 自动降级（跳过万方源，不影响其他源）。
+
+## 交付物（双文件标配 + 可选增强）
+
+每次检索自动产出：
+
+| 交付物 | 内容 |
+|--------|------|
+| **查询报告 .md** ⭐ | 检索概要 → 策略与来源 → 结果统计（年份/证据类型分布）→ 质量闸报告 → 重点文献 TOP5（可解释评分）→ 全文获取指引 → 下一步操作 → 文件清单 |
+| **文献清单 .csv** ⭐ | 15 列全字段（utf-8-sig Excel 直开） |
+| xlsx / bib / ris | 可选增强（Excel 带格式 / Zotero / NoteExpress） |
+
+对话内同步输出检索摘要（源分布 + TOP3 重点 + 万方计费提示 + 下一步操作菜单）。
+
 ## 单源脚本（可独立调用）
 
 ```bash
@@ -117,4 +153,5 @@ python scripts/search-pubmed.py --query "IDA AND (roxadustat OR FG-4592)" --arti
 python scripts/search-wanfang.py --query "缺铁性贫血" --rows 50 --json
 python scripts/search-openalex.py --query "digital marketing" --json
 python scripts/export.py --input search-results/xxx.json   # 手动导出任意结果
+python scripts/report.py --input search-results/xxx.json   # 对已有结果补生成报告
 ```
