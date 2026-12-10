@@ -197,23 +197,195 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
     out.write_text('\n'.join(L), encoding='utf-8')
     return str(out)
 
-def print_dialog_summary(query, zh_papers, en_papers, meta, report_path):
-    """对话内摘要（模仿 SmartLib 呈现风格：统计+TOP3+计费+下一步）"""
+def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
+    """docx 版查询报告（用户主交付物：查询报告.docx + 文献清单.csv）"""
+    from docx import Document
+    from docx.shared import Pt, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    all_papers = zh_papers + en_papers
+    ts = time.strftime('%Y-%m-%d %H:%M')
+    src_counter = Counter(p.get('source', '未知') for p in all_papers)
+    year_counter = Counter(str(p.get('year') or '未知') for p in all_papers)
+    ev_counter = Counter()
+    for p in all_papers:
+        _, label = evidence_info(p)
+        ev_counter[label or '原始研究/其他'] += 1
+    n_core = sum(1 for p in all_papers if p.get('is_core'))
+    n_pmid = sum(1 for p in all_papers if p.get('pmid'))
+    tops = top_papers(all_papers, 5)
+    q = meta.get('quality_stats', {})
+    dropped = q.get('dropped', {})
+    total_in = q.get('zh_in', len(zh_papers)) + q.get('en_in', len(en_papers))
+    total_drop = sum(dropped.values())
+
+    THEME = RGBColor(0xC1, 0x02, 0x01)  # 主题印章红
+    doc = Document()
+    # 标题
+    h = doc.add_heading(f'文献检索报告：{query}', level=0)
+    sub = doc.add_paragraph()
+    sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r = sub.add_run(f'{ts} · general-academic-search v2.2 · {meta.get("mode","")}模式 · 耗时 {meta.get("duration","?")}秒')
+    r.font.size = Pt(9)
+    r.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
+
+    def section(title_text):
+        hp = doc.add_heading(title_text, level=1)
+        for run in hp.runs:
+            run.font.color.rgb = THEME
+
+    def table(headers, rows):
+        t = doc.add_table(rows=1, cols=len(headers))
+        t.style = 'Light Grid Accent 1'
+        for i, htext in enumerate(headers):
+            t.rows[0].cells[i].text = htext
+        for row in rows:
+            cells = t.add_row().cells
+            for i, v in enumerate(row):
+                cells[i].text = str(v)
+        return t
+
+    # 一、检索概要
+    section('一、检索概要')
+    rows = [['检索词（中文）', query]]
+    if meta.get('en_query') and meta['en_query'] != query:
+        rows.append(['检索词（英文）', meta['en_query']])
+    rows.append(['命中文献总数', f'{len(all_papers)} 篇（中文 {len(zh_papers)} / 英文 {len(en_papers)}）'])
+    if n_pmid:
+        rows.append(['含 PMID（可溯源）', f'{n_pmid} 篇'])
+    if n_core:
+        rows.append(['核心期刊', f'{n_core} 篇'])
+    table(['项目', '数值'], rows)
+
+    # 二、检索策略与来源
+    section('二、检索策略与来源')
+    if meta.get('mode') == 'pharma':
+        doc.add_paragraph('英文主力：PubMed 循证分维度（RCT 40% → Meta/系统综述 30% → 指南 15% → 综合补充），10 年回溯', style='List Bullet')
+        doc.add_paragraph('中文主力：万方数据（中华医学会系列独家刊 + 学位论文，期刊:学位论文 ≈ 7:3）', style='List Bullet')
+        doc.add_paragraph('DOI 校验补充：Crossref；跳过：百度学术、arXiv', style='List Bullet')
+    else:
+        doc.add_paragraph('英文：OpenAlex（全学科覆盖）→ Semantic Scholar → arXiv（预印本）', style='List Bullet')
+        doc.add_paragraph('中文：百度学术 → 万方 → Crossref（DOI 校验）', style='List Bullet')
+    table(['来源', '篇数', '占比'], [[k, v, f'{100*v//max(1,len(all_papers))}%'] for k, v in src_counter.most_common(8)])
+
+    # 三、结果统计
+    section('三、结果统计')
+    doc.add_paragraph('年份分布', style='List Bullet')
+    table(['年份', '篇数'], [[k, v] for k, v in year_counter.most_common(6)])
+    doc.add_paragraph('证据类型分布', style='List Bullet')
+    table(['证据类型', '篇数'], [[k, v] for k, v in ev_counter.most_common()])
+
+    # 四、质量闸
+    section('四、质量闸报告')
+    doc.add_paragraph(f'进入闸门 {total_in} 条，丢弃 {total_drop} 条，保留 {len(all_papers)} 条'
+                      f'（保留率 {100*len(all_papers)//max(1,total_in)}%）', style='List Bullet')
+    if total_drop:
+        doc.add_paragraph(f'丢弃原因：语言错配 {dropped.get("lang_mismatch",0)} / 元数据过薄 {dropped.get("thin_metadata",0)} / 书评噪声 {dropped.get("noise",0)}', style='List Bullet')
+
+    # 五、重点文献 TOP5
+    section('五、重点文献推荐（TOP5）')
+    doc.add_paragraph('评分 = 被引(30%) + 证据等级(30%) + 时效(20%) + 核心期刊(20%)，规则透明可解释。')
+    for i, (score, p, reason) in enumerate(tops, 1):
+        pp = doc.add_paragraph()
+        rr = pp.add_run(f'{i}. {p["title"]}')
+        rr.bold = True
+        rr.font.size = Pt(11)
+        authors = (p.get('authors') or ['佚名'])[0]
+        et_al = ' 等' if len(p.get('authors') or []) > 1 else ''
+        meta_line = f'{authors}{et_al}｜{p.get("venue") or "来源未标注"}｜{p.get("year", "")}'
+        if p.get('pmid'):
+            meta_line += f'｜PMID:{p["pmid"]}'
+        if p.get('doi'):
+            meta_line += f'｜DOI:{p["doi"]}'
+        doc.add_paragraph(meta_line).runs[0].font.size = Pt(9)
+        doc.add_paragraph(f'推荐理由：{reason}（{score} 分）', style='List Bullet')
+
+    # 六、全文获取
+    section('六、全文获取')
+    doc.add_paragraph('外文 OA 全文：十级渠道自动探测（ArXiv→Unpaywall→OpenAlex→EuropePMC…），免费合法', style='List Bullet')
+    doc.add_paragraph('中文期刊全文：万方（APPKEY 月度免费额度内零成本）', style='List Bullet')
+    doilist = ','.join(p.get('doi') for _, p, _ in tops if p.get('doi'))
+    cmd = f'python scripts/download.py --doi "{doilist}"' if doilist else 'python scripts/download.py --file search-results/<本次结果>.json'
+    doc.add_paragraph(f'批量下载命令：{cmd}', style='List Bullet')
+
+    # 七、下一步可选操作
+    section('七、下一步可选操作')
+    for tip in [f'扩充文献：python scripts/run-search.py "{query}" --continue',
+                '下载全文：见「六、全文获取」命令，或对话中说「下载全文」',
+                '查看详情：文献清单按行查看，或把 PMID/DOI 发给 AI',
+                '导入文献管理：.ris → NoteExpress/EndNote；.bib → Zotero',
+                '写综述初稿：把本报告 + 文献清单发给 AI 展开']:
+        doc.add_paragraph(tip, style='List Number')
+    if meta.get('wanfang_calls'):
+        note = doc.add_paragraph()
+        nr = note.add_run(f'计费提示：本次调用万方 API {meta["wanfang_calls"]} 次（免费额度内零成本；额度在 ai.wfdata.com 控制台查看）')
+        nr.font.size = Pt(9)
+        nr.font.color.rgb = RGBColor(0x88, 0x66, 0x00)
+
+    # 附录
+    section('附录：交付文件清单')
+    table(['文件', '说明'], [
+        [Path(meta.get('report_docx', '')).name or '查询报告.docx', '查询报告（本文件）'],
+        [f'{query.replace(" ", "_")[:40]}_{time.strftime("%m%d")}.csv', '文献清单（15列全字段，Excel 直开）'],
+        ['*.ris / *.bib / *.xlsx', '可选增强（NoteExpress / Zotero / Excel 带格式）'],
+    ])
+
+    out = Path(out_dir) / f"{query.replace(' ', '_')[:40]}_报告_{time.strftime('%m%d')}.docx"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(out))
+    return str(out)
+
+def print_dialog_summary(query, zh_papers, en_papers, meta, report_docx, report_md=''):
+    """对话内摘要（无表情符号；结构：检索目标/检索策略/结果概览/标志性研究/计费提示/交付物/下一步）
+    AI 在对话中渲染时按 SKILL.md 模板加粗前缀，排版风格对齐竞品情报简报。"""
     all_papers = zh_papers + en_papers
     src_counter = Counter(p.get('source', '未知') for p in all_papers)
     tops = top_papers(all_papers, 3)
-    print("\n" + "─" * 60)
-    print(f"📋 检索摘要（{query}）")
-    print(f"   命中 {len(all_papers)} 篇：" + "、".join(f"{s} {n}" for s, n in src_counter.most_common(5)))
+    n_core = sum(1 for p in all_papers if p.get('is_core'))
+
+    print("\n" + "=" * 62)
+    print(f"检索摘要｜{query}")
+    print("=" * 62)
+    print("[检索目标]")
+    print(f"  「{query}」——命中 {len(all_papers)} 篇"
+          f"（中文 {len(zh_papers)} / 英文 {len(en_papers)}）"
+          f"{'，核心期刊 ' + str(n_core) + ' 篇' if n_core else ''}")
+    print("[检索策略]")
+    if meta.get('mode') == 'pharma':
+        print("  英文主力：PubMed 循证分维度（RCT 40% / Meta·SR 30% / 指南 15% / 综合补充）")
+        print("  中文主力：万方数据（中华医学会系列独家刊 + 学位论文）")
+        print("  DOI 校验：Crossref；跳过：百度学术、arXiv（医学无预印本价值）")
+    else:
+        print("  英文：OpenAlex → Semantic Scholar → arXiv")
+        print("  中文：百度学术 → 万方 → Crossref（DOI 校验）")
+    if meta.get('en_query') and meta['en_query'] != query:
+        print(f"  英文检索词：{meta['en_query']}")
+    print(f"  来源分布：" + "、".join(f"{s} {n}" for s, n in src_counter.most_common(5)))
     if tops:
-        print(f"\n   ⭐ 重点文献 TOP3：")
-        for i, (score, p, reason) in enumerate(tops, 1):
-            print(f"   {i}. {p['title'][:48]}（{score}分：{reason}）")
+        print("[标志性研究]")
+        for score, p, reason in tops:
+            ev = reason.split('、')[0] if reason else '相关'
+            venue = (p.get('venue') or '').strip()
+            year = p.get('year', '')
+            cite = f"，被引{p['citations']}" if p.get('citations') else ''
+            core = '，核心期刊' if p.get('is_core') else ''
+            print(f"  {ev}：{p['title'][:52]}（{venue} {year}{cite}{core}）")
     if meta.get('wanfang_calls'):
-        print(f"\n   💰 万方 API 本次消耗 {meta['wanfang_calls']} 次（免费额度内零成本）")
-    print(f"\n   📄 查询报告：{report_path}")
-    print("   👉 下一步：回复编号看摘要详情 / 说「下载全文」 / 说「继续检索」扩到200+ / RIS可直接导入NoteExpress")
-    print("─" * 60)
+        print("[计费提示]")
+        print(f"  万方 API 本次消耗 {meta['wanfang_calls']} 次（免费额度内零成本）")
+    print("[交付物]")
+    print(f"  查询报告：{report_docx}")
+    if report_md:
+        print(f"  （md 版：{report_md}）")
+    csv_name = [fp for fp in (meta.get('export_files') or {}).values() if fp.endswith('.csv')]
+    if csv_name:
+        print(f"  文献清单：{csv_name[0]}")
+    print("[下一步可选]")
+    print("  1) 回复文献编号，查看摘要与详情")
+    print("  2) 说「下载全文」——十级 OA 渠道探测免费 PDF")
+    print("  3) 说「继续检索」——扩充至 200+ 篇")
+    print("  4) 文献管理——.ris 导入 NoteExpress / .bib 导入 Zotero")
+    print("=" * 62)
 
 if __name__ == "__main__":
     # 独立使用：对已有 JSON 补生成报告
@@ -228,6 +400,11 @@ if __name__ == "__main__":
             'wanfang_calls': 0, 'quality_stats': data.get('quality_gate', {}),
             'export_files': {}, 'json_file': args.input}
     out_dir = args.outdir or str(Path(args.input).parent / "exports")
-    p = generate_report(data.get('query', 'results'), zh, en, meta, out_dir)
-    print("报告已生成:", p)
-    print_dialog_summary(data.get('query', ''), zh, en, meta, p)
+    q = data.get('query', 'results')
+    md_path = generate_report(q, zh, en, meta, out_dir)
+    meta['report_docx'] = '（生成中）'
+    docx_path = generate_report_docx(q, zh, en, meta, out_dir)
+    print("报告已生成:")
+    print("  docx:", docx_path)
+    print("  md:  ", md_path)
+    print_dialog_summary(q, zh, en, meta, docx_path, md_path)
