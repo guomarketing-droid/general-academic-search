@@ -52,12 +52,15 @@ def search_baidu_100(query):
     print(f"   ✅ 百度学术: {len(papers)} 篇")
     return papers
 
+WANFANG_CALLS = 0  # 本次会话万方 API 调用计数（计费意识提示用）
+
 def search_wanfang_zh(query, need):
     """万方数据中文检索（需 WANFANG_APP_KEY，未配置时自动跳过）"""
+    global WANFANG_CALLS
     if need <= 0:
         return []
     if not os.getenv('WANFANG_APP_KEY'):
-        print("   ⏭️ 万方源未配置 WANFANG_APP_KEY，跳过（获取：https://ai.wfdata.com/）")
+        print("   ⏭️ 万方源未配置 WANFANG_APP_KEY，跳过（运行 python scripts/setup-wanfang.py --guide 智能引导注册）")
         return []
     print(f"⏳ 万方数据补充 {need} 篇...")
     papers = []
@@ -65,6 +68,7 @@ def search_wanfang_zh(query, need):
     start = 0
     while len(papers) < need:
         want = min(50, need - len(papers))
+        WANFANG_CALLS += 1
         batch = run_python_script(
             "search-wanfang.py",
             "--query", query,
@@ -571,6 +575,8 @@ def main():
     print(f"🌐 语言: {'中文' if is_zh else '英文'}")
     print()
 
+    start_time = time.time()
+
     zh_papers = []
     en_papers = []
 
@@ -704,11 +710,26 @@ def main():
     print("="*60)
 
     # 保存 JSON
-    save_results(query, zh_papers, en_papers)
+    json_file = save_results(query, zh_papers, en_papers)
 
     # 自动导出 CSV/xlsx/BibTeX/GB-T/RIS
     print("\n📤 自动导出:")
-    auto_export(query, zh_papers, en_papers)
+    export_files = auto_export(query, zh_papers, en_papers)
+
+    # 生成查询报告 + 对话摘要（双交付物：报告 md + 文献清单 CSV）
+    try:
+        from report import generate_report, print_dialog_summary
+        report_meta = {
+            'mode': profile, 'duration': f"{time.time() - start_time:.0f}",
+            'en_query': en_query if is_zh else query, 'wanfang_calls': WANFANG_CALLS,
+            'quality_stats': qstats, 'export_files': export_files, 'json_file': json_file,
+        }
+        report_path = generate_report(query, zh_papers, en_papers, report_meta,
+                                      str(RESULTS_DIR / "exports"))
+        print(f"\n📄 查询报告已生成: {report_path}")
+        print_dialog_summary(query, zh_papers, en_papers, report_meta, report_path)
+    except Exception as e:
+        print(f"⚠️ 报告生成失败: {e}")
 
 if __name__ == "__main__":
     main()
