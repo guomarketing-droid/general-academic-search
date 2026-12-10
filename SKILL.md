@@ -20,6 +20,24 @@ description: 多源学术文献搜索技能，整合万方数据、PubMed、百�
 
 Crossref 两种模式都可用作 DOI 校验补充。
 
+## 检索式生成规范（pharma 模式必读——AI 调用前必须自己生成专业检索式）
+
+run-search.py 内部翻译只做**词级**转换（词典/LLM，"缺铁性贫血"→"iron deficiency anemia"），**不做同义词、缩写、药物名扩展**。PubMed 专业检索的 OR 扩展必须由 AI（你）在调用前生成，经 `--en-query` 传入：
+
+**生成规则（对标系统综述检索策略）：**
+1. 核心概念 = 通用名 + 缩写 + 同义词，短语加引号，OR 连接放同一括号
+2. 药物类检索必须列全代表药物（通用名 + 研发代号），如 GLP-1RA：semaglutide / tirzepatide / liraglutide / dulaglutide / exenatide / retatrutide / orforglipron
+3. **不要自己加年份和 [pt]**（脚本按循证维度自动加）；控制年限用 `--years`
+4. 多概念组之间用 AND
+
+**示例（GLP-1RA 近 3 年循证检索）：**
+```bash
+python scripts/run-search.py "GLP-1受体激动剂" --pharma --years 3 \
+  --en-query '("GLP-1" OR "glucagon-like peptide-1" OR "GLP-1RA" OR semaglutide OR tirzepatide OR retatrutide OR orforglipron)'
+```
+
+实测收益：GLP-1 裸词 12051 篇 → 专业式 19275 篇（2023-2026，**召回 +59%**），且头部结果从泛 GLP-1 综述变为头对头 RCT 与药物特异性研究。
+
 ## 快速开始
 
 ```bash
