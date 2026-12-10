@@ -121,6 +121,14 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
     else:
         L.append("- 英文：OpenAlex（全学科覆盖）→ Semantic Scholar → arXiv（预印本）")
         L.append("- 中文：百度学术 → 万方 → Crossref（DOI 校验）")
+    zh_expr = meta.get('zh_query') or ''
+    yr = meta.get('years', 10)
+    this_year = time.localtime().tm_year
+    L.append(f"{chr(10)}**实际检索式**{chr(10)}")
+    if zh_expr:
+        L.append(f'- 中文·万方：`{zh_expr}`')
+    L.append(f"- 英文·PubMed：`{meta.get('en_query', '')}`")
+    L.append(f'- 年份限定：{this_year - yr + 1}-{this_year}（近 {yr} 年）')
     L.append(f"\n| 来源 | 篇数 | 占比 |\n|---|---|---|")
     L.extend(_fmt_dist(src_counter))
 
@@ -220,11 +228,35 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
     total_drop = sum(dropped.values())
 
     THEME = RGBColor(0x00, 0x00, 0x00)  # 黑色标题（学术风）
+    from docx.oxml.ns import qn
+
+    def _cjk(run, east='宋体', ascii_f='Times New Roman'):
+        """run 级显式中英文字体（防 Word 主题字体按字符回退→忽粗忽细）"""
+        run.font.name = ascii_f  # 写入 w:rFonts ascii/hAnsi
+        run._element.rPr.rFonts.set(qn('w:eastAsia'), east)
+
     doc = Document()
+    # 样式级默认：正文宋体五号，标题黑体（学术规范）
+    normal = doc.styles['Normal']
+    normal.font.name = 'Times New Roman'
+    normal.font.size = Pt(10.5)
+    _rpr = normal.element.get_or_add_rPr()
+    _rf = _rpr.get_or_add_rFonts()
+    _rf.set(qn('w:eastAsia'), '宋体')
+    for _sname in ('Title', 'Heading 1', 'Heading 2'):
+        try:
+            _st = doc.styles[_sname]
+            _st.font.name = 'Times New Roman'
+            _strf = _st.element.get_or_add_rPr().get_or_add_rFonts()
+            _strf.set(qn('w:eastAsia'), '黑体')
+        except KeyError:
+            pass
+
     # 标题
     h = doc.add_heading(f'文献检索报告：{query}', level=0)
     for run in h.runs:
         run.font.color.rgb = THEME
+        _cjk(run, '黑体')
     sub = doc.add_paragraph()
     sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
     r = sub.add_run(f'{ts} · general-academic-search v2.2 · {meta.get("mode","")}模式 · 耗时 {meta.get("duration","?")}秒')
@@ -235,6 +267,7 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
         hp = doc.add_heading(title_text, level=1)
         for run in hp.runs:
             run.font.color.rgb = THEME
+            _cjk(run, '黑体')
 
     def table(headers, rows):
         t = doc.add_table(rows=1, cols=len(headers))
@@ -245,6 +278,7 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
             for p in cell.paragraphs:
                 for run in p.runs:
                     run.bold = True
+                    _cjk(run, '黑体')
         for row in rows:
             cells = t.add_row().cells
             for i, v in enumerate(row):
@@ -272,6 +306,14 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
     else:
         doc.add_paragraph('英文：OpenAlex（全学科覆盖）→ Semantic Scholar → arXiv（预印本）', style='List Bullet')
         doc.add_paragraph('中文：百度学术 → 万方 → Crossref（DOI 校验）', style='List Bullet')
+    zh_expr = meta.get('zh_query') or ''
+    yr = meta.get('years', 10)
+    this_year = time.localtime().tm_year
+    doc.add_paragraph('实际检索式', style='List Bullet')
+    if zh_expr:
+        doc.add_paragraph(f'中文·万方：{zh_expr}')
+        doc.add_paragraph(f"英文·PubMed：{meta.get('en_query', '')}")
+        doc.add_paragraph(f'年份限定：{this_year - yr + 1}-{this_year}（近 {yr} 年）')
     table(['来源', '篇数', '占比'], [[k, v, f'{100*v//max(1,len(all_papers))}%'] for k, v in src_counter.most_common(8)])
 
     # 三、结果统计
@@ -296,6 +338,7 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
         rr = pp.add_run(f'{i}. {p["title"]}')
         rr.bold = True
         rr.font.size = Pt(11)
+        _cjk(rr, '黑体')
         authors = (p.get('authors') or ['佚名'])[0]
         et_al = ' 等' if len(p.get('authors') or []) > 1 else ''
         meta_line = f'{authors}{et_al}｜{p.get("venue") or "来源未标注"}｜{p.get("year", "")}'
@@ -338,7 +381,26 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
 
     out = Path(out_dir) / f"{query.replace(' ', '_')[:40]}_报告_{time.strftime('%m%d')}.docx"
     out.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(out))
+    # 兜底：给所有未显式设字体的 run 补 宋体/Times New Roman（正文），显式设过的不覆盖
+    for r_el in doc.element.body.iter(qn('w:r')):
+        rPr = r_el.find(qn('w:rPr'))
+        if rPr is None:
+            rPr = r_el.makeelement(qn('w:rPr'), {})
+            r_el.insert(0, rPr)
+        rf = rPr.find(qn('w:rFonts'))
+        if rf is None:
+            rf = rPr.makeelement(qn('w:rFonts'), {})
+            rPr.insert(0, rf)
+        if not rf.get(qn('w:ascii')):
+            rf.set(qn('w:ascii'), 'Times New Roman')
+            rf.set(qn('w:hAnsi'), 'Times New Roman')
+        if not rf.get(qn('w:eastAsia')):
+            rf.set(qn('w:eastAsia'), '宋体')
+    try:
+        doc.save(str(out))
+    except PermissionError:
+        out = Path(out_dir) / f"{query.replace(' ', '_')[:40]}_报告_{time.strftime('%m%d')}_v2.docx"
+        doc.save(str(out))  # 原文件被 Word 占用时落 v2 版本
     return str(out)
 
 def print_dialog_summary(query, zh_papers, en_papers, meta, report_docx, report_md=''):
@@ -366,6 +428,12 @@ def print_dialog_summary(query, zh_papers, en_papers, meta, report_docx, report_
         print("  中文：百度学术 → 万方 → Crossref（DOI 校验）")
     if meta.get('en_query') and meta['en_query'] != query:
         print(f"  英文检索词：{meta['en_query']}")
+    zh_expr = meta.get('zh_query') or ''
+    if zh_expr:
+        print(f'  中文检索式：{zh_expr[:66]}{'…' if len(zh_expr) > 66 else ''}')
+    yr = meta.get('years', 10)
+    this_year = time.localtime().tm_year
+    print(f'  年份限定：{this_year - yr + 1}-{this_year}（近 {yr} 年）')
     print(f"  来源分布：" + "、".join(f"{s} {n}" for s, n in src_counter.most_common(5)))
     if tops:
         print("[标志性研究]")
