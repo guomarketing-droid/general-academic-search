@@ -576,6 +576,7 @@ def main():
     print()
 
     start_time = time.time()
+    en_query = query  # 默认同原词；中文分支会被翻译覆盖（防英文全科分支未定义）
 
     zh_papers = []
     en_papers = []
@@ -716,18 +717,24 @@ def main():
     print("\n📤 自动导出:")
     export_files = auto_export(query, zh_papers, en_papers)
 
-    # 生成查询报告 + 对话摘要（双交付物：报告 md + 文献清单 CSV）
+    # 生成查询报告（docx 用户主交付 + md 内部版）+ 对话摘要（双交付物：查询报告.docx + 文献清单.csv）
     try:
-        from report import generate_report, print_dialog_summary
+        from report import generate_report, generate_report_docx, print_dialog_summary
         report_meta = {
             'mode': profile, 'duration': f"{time.time() - start_time:.0f}",
-            'en_query': en_query if is_zh else query, 'wanfang_calls': WANFANG_CALLS,
+            'en_query': en_query, 'wanfang_calls': WANFANG_CALLS,
             'quality_stats': qstats, 'export_files': export_files, 'json_file': json_file,
         }
-        report_path = generate_report(query, zh_papers, en_papers, report_meta,
-                                      str(RESULTS_DIR / "exports"))
-        print(f"\n📄 查询报告已生成: {report_path}")
-        print_dialog_summary(query, zh_papers, en_papers, report_meta, report_path)
+        report_md = generate_report(query, zh_papers, en_papers, report_meta,
+                                    str(RESULTS_DIR / "exports"))
+        report_meta['report_docx'] = '（生成中）'
+        report_docx = generate_report_docx(query, zh_papers, en_papers, report_meta,
+                                           str(RESULTS_DIR / "exports"))
+        report_meta['report_docx'] = report_docx
+        export_files['report_docx'] = report_docx
+        print(f"\n📄 查询报告(docx): {report_docx}")
+        print(f"   查询报告(md):  {report_md}")
+        print_dialog_summary(query, zh_papers, en_papers, report_meta, report_docx, report_md)
     except Exception as e:
         print(f"⚠️ 报告生成失败: {e}")
 
