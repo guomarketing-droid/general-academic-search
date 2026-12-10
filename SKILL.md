@@ -1,79 +1,120 @@
 ---
 name: multi-academic-search
-description: 多源学术文献搜索技能，整合百度学术、万方数据、Crossref、Semantic Scholar、arXiv、OpenAlex、PubMed 七大搜索源。自动识别语言选择搜索源（中文→百度学术+万方+Crossref，英文→Semantic Scholar+arXiv+OpenAlex，医学→自动触发PubMed）。提供智能评分、结果去重、期刊等级标记、CSV/BibTeX导出功能。需要设置 BAIDU_API_KEY（百度学术）、WANFANG_APP_KEY（万方，可选）环境变量。
+description: 多源学术文献搜索技能，整合万方数据、PubMed、百度学术、Crossref、Semantic Scholar、arXiv、OpenAlex 七大搜索源，双模式自动切换（医学 pharma=PubMed循证分维度+万方中文主力；全科 general=OpenAlex主力+全学科覆盖）。中文关键词自动 LLM 翻译成英文检索词。检索完成自动导出 CSV/xlsx/BibTeX/GB-T 7714/RIS 五种格式。医学、财务、市场营销等任何专业可用。
 ---
 
-# Multi-Academic-Search 多源学术搜索
+# Multi-Academic-Search 多源学术搜索（v2.0）
 
 ## 概述
 
-本技能整合 7 大搜索源，自动根据关键词语言选择最优搜索策略，提供智能评分、结果去重、期刊等级标记、多格式导出功能。
+一个技能覆盖任何专业的文献查询：自动识别领域和语言，选择最优源组合，检索完成后自动导出五种格式。
+
+## 双模式（核心设计）
+
+| 模式 | 触发 | 英文主力 | 中文主力 | 跳过 |
+|------|------|----------|----------|------|
+| **医学 pharma** | 自动（检测到医学关键词）或 `--pharma` | PubMed 循证分维度（RCT 40% / Meta·SR 30% / 指南 15% / 综合补充） | 万方数据（中华医学会系列等独家刊 + 学位论文） | 百度学术、arXiv |
+| **全科 general** | 默认或 `--general` | OpenAlex（全学科覆盖最全）→ Semantic Scholar → arXiv | 百度学术 → 万方 → Crossref | — |
+
+医学词自动检测：150+ 中文医学词典（translations.py）+ 英文医学关键词表；英文全科检索检测到医学词会自动追加 PubMed。
+
+Crossref 两种模式都可用作 DOI 校验补充。
 
 ## 快速开始
 
-### 推荐方式（稳定可靠）
-
 ```bash
-# 首次搜索（100篇中文 + 100篇英文）
-python3 scripts/run-search.py "深度学习"
+# 自动模式（医学词自动切 pharma，其余 general）
+python scripts/run-search.py "缺铁性贫血"
+python scripts/run-search.py "财务报表分析"
 
-# 搜索更多（自动补充到200+篇）
-python3 scripts/run-search.py "深度学习" --continue
+# 强制指定
+python scripts/run-search.py "iron deficiency anemia" --pharma
+python scripts/run-search.py "糖尿病" --general
+
+# 继续补充到 200+ 篇
+python scripts/run-search.py "深度学习" --continue
 ```
 
-### 备选方式（TypeScript）
+## 检索链路
 
-```bash
-bun scripts/main.ts --query "深度学习" --limit 200
+### 医学 pharma 模式
+```
+中文词 → 万方(100篇: 期刊70%+学位论文30%) → Crossref中文补充
+       → LLM翻译(千帆) → PubMed分维度(RCT/Meta/指南, [pt]过滤器) → Semantic Scholar补充
 ```
 
-## 搜索策略
-
-| 关键词类型 | 中文文献 | 英文文献 |
-|------------|----------|----------|
-| 中文关键词 | 百度学术(100) → 万方补充 → Crossref补充 | arXiv → Semantic Scholar → OpenAlex |
-| 英文关键词 | - | arXiv → Semantic Scholar → OpenAlex |
-| 医学关键词 | - | PubMed → arXiv → Semantic Scholar → OpenAlex |
+### 全科 general 模式
+```
+中文词 → 百度学术(100) → 万方补充 → Crossref中文补充
+       → LLM翻译/词典 → Semantic Scholar → arXiv → OpenAlex
+英文词 → OpenAlex(100) → Semantic Scholar → arXiv → (医学词自动+PubMed)
+```
 
 ## 搜索源配置
 
-| 搜索源 | 语言 | API Key | 特点 |
+| 搜索源 | 语言 | API Key | 角色 |
 |--------|------|---------|------|
-| 百度学术 | 中文 | BAIDU_API_KEY | 中文学术资源 |
-| 万方数据 | 中文 | WANFANG_APP_KEY（可选） | 中文期刊+学位论文，未配置自动跳过 |
-| Crossref | 中英文 | 免费 | DOI数据库 |
-| Semantic Scholar | 英文 | 免费 | 引用数据全 |
-| arXiv | 英文 | 免费 | 顶会预印本 |
-| OpenAlex | 英文 | 免费 | 开放学术图谱 |
-| PubMed | 英文 | 免费 | 医学文献 |
+| 万方数据 | 中文 | WANFANG_APP_KEY | **中文主力（医学模式）**。中华医学会系列期刊独家库（2008年起约320种独家刊，知网无新版全文）+学位论文 |
+| PubMed | 英文 | 免费（NCBI_API_KEY 可选加速） | **医学主力**。[pt] 循证过滤器、MeSH、PMID |
+| OpenAlex | 英文 | 免费（OPENALEX_EMAIL 可选） | **全科主力**。2.5亿+works 全学科覆盖 |
+| 百度学术 | 中文 | BAIDU_API_KEY | 中文兜底（全科模式）；也用于 LLM 翻译 |
+| Crossref | 中英文 | 免费 | DOI 校验补充 |
+| Semantic Scholar | 英文 | 免费 | 引用数据补充 |
+| arXiv | 英文 | 免费 | 预印本（仅全科模式，AI/方法类） |
+
+## 万方数据开通引导（医学模式必读）
+
+医学模式下万方是中文主力。未配置时自动跳过并降级到百度学术。引导用户：
+
+1. 访问 [ai.wfdata.com](https://ai.wfdata.com/) 注册（个人手机号即可）
+2. 控制台自助创建 APPKEY
+3. 账户充值（按量计费，检索接口约 0.01-0.05 元/次；新用户有免费额度）
+4. 写入 `.env`：`WANFANG_APP_KEY=你的key`
+
+## API Key 配置
+
+复制 `.env.example` 为 `.env`：
+
+```bash
+BAIDU_API_KEY=xxx      # 百度学术+LLM翻译（千帆）https://console.bce.baidu.com/ai-search/qianfan/ais/console/apiKey
+WANFANG_APP_KEY=xxx    # 万方（医学模式中文主力）https://ai.wfdata.com/
+NCBI_API_KEY=xxx       # 可选，PubMed 3次/秒→10次/秒 https://www.ncbi.nlm.nih.gov/account/settings/
+OPENALEX_EMAIL=xxx     # 可选，OpenAlex 进入 polite pool
+```
+
+## 输出（v2.0 自动导出）
+
+检索完成自动导出到 `search-results/exports/`：
+
+| 格式 | 文件 | 用途 |
+|------|------|------|
+| CSV | `.csv`（utf-8-sig BOM） | Excel 直开无乱码 |
+| Excel | `.xlsx`（需 openpyxl） | 带格式表头，直接交付 |
+| BibTeX | `.bib` | Zotero/LaTeX |
+| GB/T 7714 | `.gbt` | 中文期刊投稿参考文献 |
+| RIS | `.ris` | NoteExpress/EndNote |
+
+统一字段（15列）：title / title_en / authors / year / venue / **publication_type**（循证分级）/ keywords / **doi** / **pmid** / citations / is_core（核心期刊）/ is_oa / source / url / abstract
+
+结构化摘要保留标签（BACKGROUND:/METHODS:/RESULTS:），PubMed 结果含 MeSH 主题词。
 
 ## 详细文档
 
-- **评分系统**：见 [references/scoring-guide.md](references/scoring-guide.md)
-- **API文档**：见 [references/api-docs.md](references/api-docs.md)
-- **故障排除**：见 [references/troubleshooting.md](references/troubleshooting.md)
-
-## 环境配置
-
-```bash
-# 创建 .env 文件
-echo "BAIDU_API_KEY=your_key_here" > .env
-echo "WANFANG_APP_KEY=your_key_here" >> .env   # 可选，万方源
-```
-
-获取 BAIDU_API_KEY：[百度智能云千帆平台](https://console.bce.baidu.com/ai-search/qianfan/ais/console/apiKey)
-
-获取 WANFANG_APP_KEY：[万方开放平台](https://ai.wfdata.com/) 登录后自助创建（个人可申请，检索接口可试用；接口文档见 [wanfangdata/wfdata-open-skills](https://github.com/wanfangdata/wfdata-open-skills)）
+- 评分系统：[references/scoring-guide.md](references/scoring-guide.md)
+- 万方 API：[references/wanfang-api-catalog.md](references/wanfang-api-catalog.md)
+- 故障排除：[references/troubleshooting.md](references/troubleshooting.md)
 
 ## 依赖
 
 ```bash
-pip3 install requests
+pip install requests openpyxl   # openpyxl 可选（xlsx 导出）
 ```
 
-## 输出文件
+## 单源脚本（可独立调用）
 
-搜索完成后自动生成于 `search-results/` 目录：
-- `search-results-{timestamp}.json` - 完整结果
-- `search-results-zh-{timestamp}.json` - 中文结果
-- `search-results-en-{timestamp}.json` - 英文结果
+```bash
+python scripts/search-pubmed.py --query "IDA AND (roxadustat OR FG-4592)" --article_type "Randomized Controlled Trial" --json
+python scripts/search-wanfang.py --query "缺铁性贫血" --rows 50 --json
+python scripts/search-openalex.py --query "digital marketing" --json
+python scripts/export.py --input search-results/xxx.json   # 手动导出任意结果
+```
