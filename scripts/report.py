@@ -219,10 +219,12 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
     total_in = q.get('zh_in', len(zh_papers)) + q.get('en_in', len(en_papers))
     total_drop = sum(dropped.values())
 
-    THEME = RGBColor(0xC1, 0x02, 0x01)  # 主题印章红
+    THEME = RGBColor(0x00, 0x00, 0x00)  # 黑色标题（学术风）
     doc = Document()
     # 标题
     h = doc.add_heading(f'文献检索报告：{query}', level=0)
+    for run in h.runs:
+        run.font.color.rgb = THEME
     sub = doc.add_paragraph()
     sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
     r = sub.add_run(f'{ts} · general-academic-search v2.2 · {meta.get("mode","")}模式 · 耗时 {meta.get("duration","?")}秒')
@@ -236,9 +238,13 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
 
     def table(headers, rows):
         t = doc.add_table(rows=1, cols=len(headers))
-        t.style = 'Light Grid Accent 1'
+        t.style = 'Table Grid'  # 黑白细线，学术排版
         for i, htext in enumerate(headers):
-            t.rows[0].cells[i].text = htext
+            cell = t.rows[0].cells[i]
+            cell.text = htext
+            for p in cell.paragraphs:
+                for run in p.runs:
+                    run.bold = True
         for row in rows:
             cells = t.add_row().cells
             for i, v in enumerate(row):
@@ -370,9 +376,6 @@ def print_dialog_summary(query, zh_papers, en_papers, meta, report_docx, report_
             cite = f"，被引{p['citations']}" if p.get('citations') else ''
             core = '，核心期刊' if p.get('is_core') else ''
             print(f"  {ev}：{p['title'][:52]}（{venue} {year}{cite}{core}）")
-    if meta.get('wanfang_calls'):
-        print("[计费提示]")
-        print(f"  万方 API 本次消耗 {meta['wanfang_calls']} 次（免费额度内零成本）")
     print("[交付物]")
     print(f"  查询报告：{report_docx}")
     if report_md:
@@ -380,6 +383,9 @@ def print_dialog_summary(query, zh_papers, en_papers, meta, report_docx, report_
     csv_name = [fp for fp in (meta.get('export_files') or {}).values() if fp.endswith('.csv')]
     if csv_name:
         print(f"  文献清单：{csv_name[0]}")
+    if meta.get('wanfang_calls'):
+        print("[计费提示]")
+        print(f"  万方 API 本次消耗 {meta['wanfang_calls']} 次（免费额度内零成本）")
     print("[下一步可选]")
     print("  1) 回复文献编号，查看摘要与详情")
     print("  2) 说「下载全文」——十级 OA 渠道探测免费 PDF")
