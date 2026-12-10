@@ -8,10 +8,10 @@ import sys
 import argparse
 import json
 
-def search_crossref(query: str, rows: int = 100, include_abstract: bool = False) -> list:
+def search_crossref(query: str, rows: int = 100, include_abstract: bool = True) -> list:
     """搜索 Crossref 数据库"""
     url = "https://api.crossref.org/works"
-    fields = 'title,author,created,container-title,is-referenced-by-count,URL'
+    fields = 'title,author,created,container-title,is-referenced-by-count,URL,DOI,type'
     if include_abstract:
         fields += ',abstract'
     params = {
@@ -20,26 +20,35 @@ def search_crossref(query: str, rows: int = 100, include_abstract: bool = False)
         'sort': 'relevance',
         'select': fields
     }
-    
+
     try:
         response = requests.get(url, params=params, timeout=30)
         response.raise_for_status()
         data = response.json()
-        
+
         papers = []
         for item in data.get('message', {}).get('items', []):
+            # Crossref 摘要是 JATS XML，去标签
+            abstract = (item.get('abstract') or '')
+            if abstract:
+                import re
+                abstract = re.sub(r'<[^>]+>', ' ', abstract)
+                abstract = re.sub(r'\s+', ' ', abstract).strip()
             paper = {
                 'title': ' '.join(item.get('title', [])),
-                'authors': [f"{a.get('given', '')} {a.get('family', '')}".strip() 
+                'authors': [f"{a.get('given', '')} {a.get('family', '')}".strip()
                            for a in item.get('author', [])],
                 'year': item.get('created', {}).get('date-parts', [[0]])[0][0],
                 'citations': item.get('is-referenced-by-count', 0),
                 'venue': ' '.join(item.get('container-title', [])) or 'Unknown',
+                'publication_type': item.get('type', ''),
+                'doi': item.get('DOI', ''),
                 'url': item.get('URL'),
-                'abstract': item.get('abstract', '') if include_abstract else ''
+                'abstract': abstract,
+                'source': 'Crossref',
             }
             papers.append(paper)
-        
+
         return papers
     except Exception as e:
         print(f"Crossref 搜索失败：{e}", file=sys.stderr)
