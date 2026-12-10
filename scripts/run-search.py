@@ -27,9 +27,10 @@ def load_env():
 
 def run_python_script(script_name, *args, timeout=60):
     script_path = SCRIPTS_DIR / script_name
-    cmd = ["python", str(script_path)] + list(args)
+    cmd = ["python", "-X", "utf8", str(script_path)] + list(args)
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                                encoding='utf-8', errors='replace')
         if result.returncode == 0:
             for line in result.stdout.strip().split('\n'):
                 if line.startswith('['):
@@ -246,20 +247,117 @@ def search_openalex(query, need):
     return papers
 
 def translate_keyword(query):
-    translations = {
-        '强化学习': 'reinforcement learning',
-        '深度学习': 'deep learning',
-        '神经网络': 'neural network',
-        '数字孪生': 'digital twin',
-        '无人机': 'UAV drone',
-        '人工智能': 'artificial intelligence',
-        '机器学习': 'machine learning',
-    }
-    return translations.get(query, query)
+    """中文关键词→英文：词典精确/子串匹配 → 千帆 LLM 翻译 → 原词"""
+    if not is_chinese(query):
+        return query
+    from translations import MEDICAL_DICT, GENERAL_DICT
+    merged = {**GENERAL_DICT, **MEDICAL_DICT}
+    # 1) 词典精确匹配
+    if query in merged:
+        return merged[query]
+    # 2) 词典子串匹配：取 query 中包含的最长词典键，逐段替换（"财务报表分析"→"financial statement 分析"…）
+    hit = None
+    for k in sorted(merged, key=len, reverse=True):
+        if k in query:
+            hit = k
+            break
+    if hit:
+        # 只有当命中词覆盖 query 大部分内容时才替换（避免"财务报表分析"只换掉"报表"类碎片）
+        if len(hit) >= max(2, len(query) - 2):
+            print(f"   📖 词典翻译: '{query}' → '{merged[hit]}'")
+            return merged[hit]
+    # 3) 千帆 LLM 翻译（AI-Search key 有 LLM 权限时可用，401 则回退）
+    api_key = os.getenv('BAIDU_API_KEY')
+    if api_key:
+        try:
+            import urllib.request
+            payload = {
+                'messages': [{'role': 'user', 'content': f'把以下中文检索词翻译成英文学术检索词（PubMed/Crossref 用）。只返回英文翻译本身，不要解释、不要引号、不要句号。如果是多个概念用 AND 连接。检索词：{query}'}],
+                'model': 'ernie-4.5-turbo-32k',
+                'stream': False,
+                'max_completion_tokens': 100,
+            }
+            req = urllib.request.Request(
+                'https://qianfan.baidubce.com/v2/chat/completions',
+                data=json.dumps(payload).encode(), method='POST',
+                headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {api_key}'})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                result = json.loads(r.read().decode())
+            en = result.get('choices', [{}])[0].get('message', {}).get('content', '').strip().strip('"\'。.')
+            if en and not is_chinese(en):
+                print(f"   🌐 LLM翻译: '{query}' → '{en}'")
+                return en
+        except Exception as e:
+            print(f"   ⚠️ LLM翻译失败({str(e)[:40]})，使用原词")
+    else:
+        print("   ⚠️ 未配置 BAIDU_API_KEY，无法自动翻译，英文源将使用原中文词（建议配置）")
+    return query
 
 def is_chinese(text):
     chinese_chars = len([c for c in text if '\u4e00' <= c <= '\u9fff'])
     return chinese_chars > len(text) * 0.3
+
+# \u82f1\u6587\u533b\u5b66\u5173\u952e\u8bcd\uff08pharma \u6a21\u5f0f\u81ea\u52a8\u68c0\u6d4b\u7528\uff09
+EN_MEDICAL_WORDS = [
+    'anemia', 'leukemia', 'lymphoma', 'cancer', 'tumor', 'diabetes', 'hypertension',
+    'stroke', 'dialysis', 'chemotherapy', 'immunotherapy', 'vaccine', 'infection',
+    'clinical trial', 'patient', 'disease', 'therapy', 'drug', 'dose', 'efficacy',
+    'safety', 'adverse', 'diagnosis', 'treatment', 'medical', 'medicine', 'nursing',
+    'pubmed', 'mesh', 'randomized', 'placebo', 'oncology', 'cardiology', 'nephrology',
+]
+
+def is_medical(query):
+    """\u533b\u5b66\u5173\u952e\u8bcd\u68c0\u6d4b\uff08\u4e2d\u82f1\u6587\uff09"""
+    from translations import MEDICAL_DICT
+    if any(zh in query for zh in MEDICAL_DICT):
+        return True
+    q = query.lower()
+    return any(w in q for w in EN_MEDICAL_WORDS)
+
+def search_pubmed_dimensions(en_query, total=100):
+    """PubMed \u5faa\u8bc1\u5206\u7ef4\u5ea6\u68c0\u7d22\uff1aRCT/Meta/SR \u2192 \u6307\u5357 \u2192 \u7efc\u5408\u8865\u5145\uff08[pt] \u8fc7\u6ee4\u5668\uff09"""
+    print(f"\u23f3 PubMed \u5faa\u8bc1\u5206\u7ef4\u5ea6\u68c0\u7d22...")
+    papers = []
+    seen_pmids = set()
+    dimensions = [
+        ('Randomized Controlled Trial[pt] OR Clinical Trial[pt]', round(total * 0.4)),
+        ('Systematic Review[pt] OR Meta-Analysis[pt]', round(total * 0.3)),
+        ('Practice Guideline[pt] OR Guideline[pt]', round(total * 0.15)),
+        (None, total),  # \u7efc\u5408\u8865\u5145\u5230\u76ee\u6807
+    ]
+    for pt_filter, quota in dimensions:
+        if len(papers) >= total:
+            break
+        label = pt_filter.split('[')[0].strip() if pt_filter else '\u7efc\u5408'
+        batch = run_python_script(
+            "search-pubmed.py",
+            "--query", en_query,
+            "--max_results", str(quota),
+            "--article_type", pt_filter,
+            "--json",
+            timeout=90,
+        ) if pt_filter else run_python_script(
+            "search-pubmed.py", "--query", en_query, "--max_results", str(total), "--json", timeout=90)
+        new = [p for p in batch if p.get('pmid') and p['pmid'] not in seen_pmids]
+        seen_pmids.update(p.get('pmid') for p in new)
+        papers.extend(new)
+        print(f"   \u2705 PubMed[{label}]: +{len(new)} \u7bc7")
+        time.sleep(0.4)
+    print(f"    PubMed \u5206\u7ef4\u5ea6\u5408\u8ba1: {len(papers)} \u7bc7")
+    return papers
+
+def auto_export(query, zh_papers, en_papers):
+    """\u641c\u7d22\u5b8c\u6210\u540e\u81ea\u52a8\u5bfc\u51fa CSV/xlsx/BibTeX/GB-T/RIS"""
+    try:
+        from export import export_all
+        all_papers = zh_papers + en_papers
+        stem = query.replace(' ', '_')[:40] + '_' + time.strftime('%m%d')
+        out_dir = str(RESULTS_DIR / "exports")
+        files = export_all(all_papers, out_dir, stem)
+        return files
+    except Exception as e:
+        print(f"\u26a0\ufe0f \u81ea\u52a8\u5bfc\u51fa\u5931\u8d25: {e}")
+        return {}
 
 def save_results(query, zh_papers, en_papers):
     RESULTS_DIR.mkdir(exist_ok=True)
@@ -377,31 +475,48 @@ def search_more_en(query, existing_en, target_total=200):
 
 def main():
     if len(sys.argv) < 2:
-        print("用法: python run-search.py <关键词> [--continue]")
+        print("用法: python run-search.py <关键词> [--continue] [--pharma] [--general]")
         print("示例:")
-        print("  python run-search.py 强化学习          # 首次搜索")
-        print("  python run-search.py 强化学习 --continue  # 搜索更多")
+        print("  python run-search.py 强化学习              # 全科模式（自动检测医学词切 pharma）")
+        print("  python run-search.py 缺铁性贫血 --pharma   # 强制医学模式")
+        print("  python run-search.py 强化学习 --continue   # 搜索更多")
+        print("")
+        print("模式说明:")
+        print("  pharma 医学模式: PubMed[pt]分维度(英文主力) + 万方(中文主力) + Crossref校验；跳过百度学术/arXiv")
+        print("  general 全科模式: OpenAlex(英文主力) + S2/arXiv + 百度学术+万方(中文) + Crossref校验")
         sys.exit(1)
-    
+
     query = sys.argv[1]
     continue_mode = "--continue" in sys.argv
-    
+    force_pharma = "--pharma" in sys.argv
+    force_general = "--general" in sys.argv
+
     load_env()
-    
+
+    # profile 决策：显式指定 > 医学词自动检测
+    if force_pharma:
+        profile = 'pharma'
+    elif force_general:
+        profile = 'general'
+    else:
+        profile = 'pharma' if is_medical(query) else 'general'
+
     print("="*60)
     if continue_mode:
         print(f"🔍 继续搜索更多: {query}")
     else:
         print(f"🔍 多源学术搜索: {query}")
+    print(f"📋 模式: {'医学 pharma' if profile=='pharma' else '全科 general'}"
+          + ('（检测到医学关键词，可用 --general 强制全科）' if profile=='pharma' and not force_pharma else ''))
     print("="*60)
 
     is_zh = is_chinese(query)
     print(f"🌐 语言: {'中文' if is_zh else '英文'}")
     print()
-    
+
     zh_papers = []
     en_papers = []
-    
+
     # 检查是否继续模式
     existing_data = None
     if continue_mode:
@@ -409,28 +524,59 @@ def main():
         if not existing_data:
             print("⚠️ 未找到已有结果，执行首次搜索")
             continue_mode = False
-    
+
     if continue_mode and existing_data:
         # 继续搜索模式
         print("📚 继续搜索模式: 补充更多文献")
         print()
-        
+
         zh_papers = existing_data.get('zh_papers', [])
         en_papers = existing_data.get('en_papers', [])
-        
-        # 继续搜索中文
+
         new_zh = search_more_zh(query, zh_papers, 200)
         zh_papers = zh_papers + new_zh
-        
-        # 继续搜索英文
+
         en_query = translate_keyword(query)
         new_en = search_more_en(en_query, en_papers, 200)
         en_papers = en_papers + new_en
-        
-    elif is_zh:
-        print("📚 中文关键词策略: 100篇中文 + 100篇英文")
+
+    elif profile == 'pharma':
+        # ===== 医学模式：PubMed 英文主力 + 万方中文主力 + Crossref 校验 =====
+        print("📚 医学模式: PubMed(英文主力) + 万方(中文主力) + Crossref(校验)")
+        print("   ⏭️ 跳过: 百度学术（元数据质量差，万方为中文正典库）、arXiv（医学无预印本价值）")
         print()
-        
+
+        if is_zh:
+            # 中文主力：万方（中华医学会系列等独家刊）
+            print("📖 中文文献（万方主力，目标100篇）:")
+            zh_papers = search_wanfang_zh(query, 100)
+            if len(zh_papers) < 100:
+                need = 100 - len(zh_papers)
+                crossref_papers = search_crossref_zh(query, need)
+                zh_papers = zh_papers + crossref_papers
+            print(f"   📊 中文总计: {len(zh_papers)} 篇\n")
+
+            en_query = translate_keyword(query)
+        else:
+            en_query = query
+
+        # 英文主力：PubMed 循证分维度
+        print(f"📖 英文文献（PubMed 分维度，目标100篇）:")
+        print(f"   检索词: '{en_query}'")
+        en_papers = search_pubmed_dimensions(en_query, 100)
+        if len(en_papers) < 100:
+            need = 100 - len(en_papers)
+            semantic_papers = search_semantic_scholar(en_query, need)
+            existing_pmids = {p.get('pmid') for p in en_papers if p.get('pmid')}
+            semantic_papers = [p for p in semantic_papers if not p.get('pmid') or p['pmid'] not in existing_pmids]
+            en_papers = en_papers + semantic_papers
+        print(f"   📊 英文总计: {len(en_papers)} 篇\n")
+
+    elif is_zh:
+        # ===== 全科模式·中文关键词 =====
+        print("📚 全科模式·中文关键词: 100篇中文 + 100篇英文")
+        print()
+
         # 中文部分：百度 → 万方 → Crossref
         print("📖 中文文献（目标100篇）:")
         zh_papers = search_baidu_100(query)
@@ -446,47 +592,48 @@ def main():
             crossref_papers = search_crossref_zh(query, need)
             zh_papers = zh_papers + crossref_papers
         print(f"   📊 中文总计: {len(zh_papers)} 篇\n")
-        
+
         # 英文部分
         en_query = translate_keyword(query)
         print(f"📖 英文文献（目标100篇）:")
-        print(f"   翻译: '{query}' → '{en_query}'")
-        
-        # 策略调整：由于arXiv限制严格，先尝试Semantic Scholar
+        print(f"   检索词: '{en_query}'")
+
         print("   📝 搜索策略: Semantic Scholar → arXiv → OpenAlex")
-        
+
         en_papers = search_semantic_scholar(en_query, 100)
         if len(en_papers) < 100:
             need = 100 - len(en_papers)
-            # arXiv和Semantic Scholar之间添加延迟
             print("   ⏱️ 等待5秒后搜索arXiv...")
             time.sleep(5)
             arxiv_papers = search_arxiv_100(en_query)
-            # 合并时优先保留arXiv（权重更高）
             existing_titles = {p['title'].lower() for p in en_papers}
             new_arxiv = [p for p in arxiv_papers if p['title'].lower() not in existing_titles]
-            en_papers = new_arxiv + en_papers  # arXiv放前面
-            en_papers = en_papers[:100]  # 截断到100篇
+            en_papers = new_arxiv + en_papers
+            en_papers = en_papers[:100]
         if len(en_papers) < 100:
             need = 100 - len(en_papers)
             openalex_papers = search_openalex(en_query, need)
             en_papers = en_papers + openalex_papers
         print(f"   📊 英文总计: {len(en_papers)} 篇\n")
     else:
-        # 英文关键词
-        print("📚 英文关键词策略: 100篇英文")
+        # ===== 全科模式·英文关键词 =====
+        print("📚 全科模式·英文关键词: 100篇英文")
+        print("   📝 搜索策略: OpenAlex(全科主力) → Semantic Scholar → arXiv(预印本)")
         print()
-        en_papers = search_arxiv_100(query)
+        en_papers = search_openalex(query, 100)
         if len(en_papers) < 100:
             need = 100 - len(en_papers)
             semantic_papers = search_semantic_scholar(query, need)
             en_papers = en_papers + semantic_papers
         if len(en_papers) < 100:
             need = 100 - len(en_papers)
-            openalex_papers = search_openalex(query, need)
-            en_papers = en_papers + openalex_papers
+            en_papers = en_papers + search_arxiv_100(query)
+        # 医学词自动补 PubMed
+        if is_medical(query):
+            print("   🏥 检测到医学关键词，追加 PubMed")
+            en_papers = search_pubmed_dimensions(query, 100) + en_papers
         print(f"   📊 英文总计: {len(en_papers)} 篇\n")
-    
+
     # 汇总
     print("="*60)
     print("📊 搜索结果汇总:")
@@ -494,9 +641,13 @@ def main():
     print(f"   英文文献: {len(en_papers)} 篇")
     print(f"   总计: {len(zh_papers) + len(en_papers)} 篇")
     print("="*60)
-    
-    # 保存结果
+
+    # 保存 JSON
     save_results(query, zh_papers, en_papers)
+
+    # 自动导出 CSV/xlsx/BibTeX/GB-T/RIS
+    print("\n📤 自动导出:")
+    auto_export(query, zh_papers, en_papers)
 
 if __name__ == "__main__":
     main()
