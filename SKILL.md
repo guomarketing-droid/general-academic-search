@@ -67,9 +67,11 @@ python scripts/run-search.py "深度学习" --continue
 医学模式下万方是中文主力。未配置时自动跳过并降级到百度学术。引导用户：
 
 1. 访问 [ai.wfdata.com](https://ai.wfdata.com/) 注册（个人手机号即可）
-2. 控制台自助创建 APPKEY
-3. 账户充值（按量计费，检索接口约 0.01-0.05 元/次；新用户有免费额度）
-4. 写入 `.env`：`WANFANG_APP_KEY=你的key`
+2. 点击屏幕左侧「技能·API」→ 屏幕上方「我的订阅」→ 屏幕最下方「App Key」→ 右侧「申请App Key」
+3. 额度与充值见 [references/recharge-guide.md](references/recharge-guide.md)（用户说「充值/额度/配额」时按该文件呈现）
+4. 写入 `.env`：`WANFANG_APP_KEY=你的key`（或运行 `python scripts/setup-wanfang.py --key <key>` 自动写入+验证）
+
+**自动化工具**：`setup-wanfang.py --guide`（展示步骤卡+自动开浏览器）/ `--key X`（写入+验证）/ `--check`（体检）。
 
 ## API Key 配置
 
@@ -159,12 +161,12 @@ python scripts/setup-wanfang.py --check        # 体检现有 key
   {证据类型}：**{文献标题}**（{期刊} {年份}，被引{n}）
   …TOP3…
 
-**计费提示**
-  万方 API 本次消耗 {n} 次（免费额度内零成本）
-
 **交付物**
   查询报告：{docx 路径}
   文献清单：{csv 路径}
+
+**计费提示**
+  万方 API 本次消耗 {n} 次（免费额度内零成本；充值与额度说明按 references/recharge-guide.md 呈现）
 
 **下一步可选**
   1) 回复文献编号，查看摘要与详情
