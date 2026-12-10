@@ -318,8 +318,9 @@ def is_medical(query):
     q = query.lower()
     return any(w in q for w in EN_MEDICAL_WORDS)
 
-def search_pubmed_dimensions(en_query, total=100):
-    """PubMed \u5faa\u8bc1\u5206\u7ef4\u5ea6\u68c0\u7d22\uff1aRCT/Meta/SR \u2192 \u6307\u5357 \u2192 \u7efc\u5408\u8865\u5145\uff08[pt] \u8fc7\u6ee4\u5668\uff09"""
+def search_pubmed_dimensions(en_query, total=100, years=10):
+    """PubMed \u5faa\u8bc1\u5206\u7ef4\u5ea6\u68c0\u7d22\uff1aRCT/Meta/SR \u2192 \u6307\u5357 \u2192 \u7efc\u5408\u8865\u5145\uff08[pt] \u8fc7\u6ee4\u5668\uff09
+    en_query \u652f\u6301\u5b8c\u6574 PubMed \u68c0\u7d22\u5f0f\uff08AI \u751f\u6210\u7684 OR \u6269\u5c55\u5f0f\u76f4\u901a\uff09"""
     print(f"\u23f3 PubMed \u5faa\u8bc1\u5206\u7ef4\u5ea6\u68c0\u7d22...")
     papers = []
     seen_pmids = set()
@@ -337,11 +338,13 @@ def search_pubmed_dimensions(en_query, total=100):
             "search-pubmed.py",
             "--query", en_query,
             "--max_results", str(quota),
+            "--years", str(years),
             "--article_type", pt_filter,
             "--json",
             timeout=90,
         ) if pt_filter else run_python_script(
-            "search-pubmed.py", "--query", en_query, "--max_results", str(total), "--json", timeout=90)
+            "search-pubmed.py", "--query", en_query, "--max_results", str(total),
+            "--years", str(years), "--json", timeout=90)
         new = [p for p in batch if p.get('pmid') and p['pmid'] not in seen_pmids]
         seen_pmids.update(p.get('pmid') for p in new)
         papers.extend(new)
@@ -536,13 +539,16 @@ def search_more_en(query, existing_en, target_total=200):
 
 def main():
     if len(sys.argv) < 2:
-        print("用法: python run-search.py <关键词> [--continue] [--pharma] [--general]")
+        print("用法: python run-search.py <关键词> [--pharma|--general] [--en-query \"专业检索式\"] [--years N] [--continue]")
         print("示例:")
         print("  python run-search.py 强化学习              # 全科模式（自动检测医学词切 pharma）")
         print("  python run-search.py 缺铁性贫血 --pharma   # 强制医学模式")
-        print("  python run-search.py 强化学习 --continue   # 搜索更多")
+        print('  python run-search.py "GLP-1受体激动剂" --pharma --years 3 \\')
+        print('       --en-query "(\'GLP-1\' OR \'glucagon-like peptide-1\' OR semaglutide OR tirzepatide OR retatrutide OR orforglipron)"')
         print("")
-        print("模式说明:")
+        print("说明:")
+        print("  --en-query  AI 预生成的 PubMed 专业检索式（同义词/缩写/药物名 OR 扩展），覆盖内部翻译")
+        print("  --years     PubMed 回溯年限（默认 10）")
         print("  pharma 医学模式: PubMed[pt]分维度(英文主力) + 万方(中文主力) + Crossref校验；跳过百度学术/arXiv")
         print("  general 全科模式: OpenAlex(英文主力) + S2/arXiv + 百度学术+万方(中文) + Crossref校验")
         sys.exit(1)
@@ -551,6 +557,15 @@ def main():
     continue_mode = "--continue" in sys.argv
     force_pharma = "--pharma" in sys.argv
     force_general = "--general" in sys.argv
+    # AI 预生成的专业检索式（同义词/缩写/药物名 OR 扩展），覆盖内部翻译——专业检索的正确入口
+    en_query_override = None
+    if "--en-query" in sys.argv:
+        en_query_override = sys.argv[sys.argv.index("--en-query") + 1]
+    years = 10
+    if "--years" in sys.argv:
+        years = int(sys.argv[sys.argv.index("--years") + 1])
+    if en_query_override:
+        print(f"📝 使用 AI 生成检索式: {en_query_override[:80]}{'...' if len(en_query_override) > 80 else ''}")
 
     load_env()
 
@@ -623,11 +638,13 @@ def main():
             en_query = translate_keyword(query)
         else:
             en_query = query
+        if en_query_override:
+            en_query = en_query_override
 
         # 英文主力：PubMed 循证分维度
         print(f"📖 英文文献（PubMed 分维度，目标100篇）:")
         print(f"   检索词: '{en_query}'")
-        en_papers = search_pubmed_dimensions(en_query, 100)
+        en_papers = search_pubmed_dimensions(en_query, 100, years)
         if len(en_papers) < 100:
             need = 100 - len(en_papers)
             semantic_papers = search_semantic_scholar(en_query, need)
@@ -659,6 +676,8 @@ def main():
 
         # 英文部分
         en_query = translate_keyword(query)
+        if en_query_override:
+            en_query = en_query_override
         print(f"📖 英文文献（目标100篇）:")
         print(f"   检索词: '{en_query}'")
 
@@ -695,7 +714,7 @@ def main():
         # 医学词自动补 PubMed
         if is_medical(query):
             print("   🏥 检测到医学关键词，追加 PubMed")
-            en_papers = search_pubmed_dimensions(query, 100) + en_papers
+            en_papers = search_pubmed_dimensions(en_query_override or query, 100, years) + en_papers
         print(f"   📊 英文总计: {len(en_papers)} 篇\n")
 
     # 质量闸（保存/导出前过滤）
