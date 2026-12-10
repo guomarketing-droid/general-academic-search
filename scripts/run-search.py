@@ -53,8 +53,20 @@ def search_baidu_100(query):
     return papers
 
 WANFANG_CALLS = 0  # 本次会话万方 API 调用计数（计费意识提示用）
+ZH_QUERY_USED = ''  # 万方实际使用的检索式（含年份限定，报告/摘要展示用）
 
-def search_wanfang_zh(query, need):
+def _build_zh_expr(query, expr, years):
+    """组装万方最终检索式：AI 扩展式（或原词）+ 年份限定（PQ 语法已实测）"""
+    global ZH_QUERY_USED
+    base = expr or query
+    if years and 'PublishYear' not in base and '年份' not in base:
+        from datetime import datetime
+        this_year = datetime.now().year
+        base = f"({base}) AND PublishYear:[{this_year - years + 1} TO {this_year}]"
+    ZH_QUERY_USED = base
+    return base
+
+def search_wanfang_zh(query, need, expr=None, years=None):
     """万方数据中文检索（需 WANFANG_APP_KEY，未配置时自动跳过）"""
     global WANFANG_CALLS
     if need <= 0:
@@ -62,6 +74,7 @@ def search_wanfang_zh(query, need):
     if not os.getenv('WANFANG_APP_KEY'):
         print("   ⏭️ 万方源未配置 WANFANG_APP_KEY，跳过（运行 python scripts/setup-wanfang.py --guide 智能引导注册）")
         return []
+    zh_expr = _build_zh_expr(query, expr, years)
     print(f"⏳ 万方数据补充 {need} 篇...")
     papers = []
     # 万方官方建议 rows≤50，分页拉取
@@ -71,7 +84,7 @@ def search_wanfang_zh(query, need):
         WANFANG_CALLS += 1
         batch = run_python_script(
             "search-wanfang.py",
-            "--query", query,
+            "--query", zh_expr,
             "--rows", str(want),
             "--start", str(start),
             "--json",
@@ -467,7 +480,7 @@ def quality_gate(zh_papers, en_papers, query):
               f"（语言错配 {stats['dropped']['lang_mismatch']} / 元数据过薄 {stats['dropped']['thin_metadata']} / 噪声 {stats['dropped']['noise']}）")
     return zh_out, en_out, stats
 
-def search_more_zh(query, existing_zh, target_total=200):
+def search_more_zh(query, existing_zh, target_total=200, expr=None, years=None):
     """搜索更多中文文献"""
     current = len(existing_zh)
     need = target_total - current
@@ -479,7 +492,7 @@ def search_more_zh(query, existing_zh, target_total=200):
     # 先用万方深页补充（覆盖学位论文，与百度学术互补）
     existing_titles = {p['title'] for p in existing_zh}
     papers = []
-    wanfang_papers = search_wanfang_zh(query, need)
+    wanfang_papers = search_wanfang_zh(query, need, expr, years)
     papers.extend([p for p in wanfang_papers if p['title'] not in existing_titles])
     existing_titles.update(p['title'] for p in papers)
 
@@ -561,6 +574,11 @@ def main():
     en_query_override = None
     if "--en-query" in sys.argv:
         en_query_override = sys.argv[sys.argv.index("--en-query") + 1]
+    zh_query_override = None
+    if "--zh-query" in sys.argv:
+        zh_query_override = sys.argv[sys.argv.index("--zh-query") + 1]
+    if zh_query_override:
+        print(f"📝 使用 AI 生成中文检索式: {zh_query_override[:60]}...")
     years = 10
     if "--years" in sys.argv:
         years = int(sys.argv[sys.argv.index("--years") + 1])
@@ -612,7 +630,7 @@ def main():
         zh_papers = existing_data.get('zh_papers', [])
         en_papers = existing_data.get('en_papers', [])
 
-        new_zh = search_more_zh(query, zh_papers, 200)
+        new_zh = search_more_zh(query, zh_papers, 200, zh_query_override, years)
         zh_papers = zh_papers + new_zh
 
         en_query = translate_keyword(query)
@@ -628,7 +646,7 @@ def main():
         if is_zh:
             # 中文主力：万方（中华医学会系列等独家刊）
             print("📖 中文文献（万方主力，目标100篇）:")
-            zh_papers = search_wanfang_zh(query, 100)
+            zh_papers = search_wanfang_zh(query, 100, zh_query_override, years)
             if len(zh_papers) < 100:
                 need = 100 - len(zh_papers)
                 crossref_papers = search_crossref_zh(query, need)
@@ -663,7 +681,7 @@ def main():
         zh_papers = search_baidu_100(query)
         if len(zh_papers) < 100:
             need = 100 - len(zh_papers)
-            wanfang_papers = search_wanfang_zh(query, need)
+            wanfang_papers = search_wanfang_zh(query, need, expr, years)
             # 去重合并
             existing_titles = {p['title'] for p in zh_papers}
             wanfang_papers = [p for p in wanfang_papers if p['title'] not in existing_titles]
@@ -741,7 +759,8 @@ def main():
         from report import generate_report, generate_report_docx, print_dialog_summary
         report_meta = {
             'mode': profile, 'duration': f"{time.time() - start_time:.0f}",
-            'en_query': en_query, 'wanfang_calls': WANFANG_CALLS,
+            'en_query': en_query, 'zh_query': ZH_QUERY_USED or query, 'years': years,
+            'wanfang_calls': WANFANG_CALLS,
             'quality_stats': qstats, 'export_files': export_files, 'json_file': json_file,
         }
         report_md = generate_report(query, zh_papers, en_papers, report_meta,
