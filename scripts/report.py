@@ -95,13 +95,17 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
     L = []
     L.append(f"# 文献检索报告：{query}\n")
     L.append(f"> 生成时间 {ts} · general-academic-search v2.2 · {meta.get('mode','')}模式 · 耗时 {meta.get('duration','?')}s\n")
+    L.append("> **本次交付 2 份文件**：本报告（过程与结论）+ 文献清单 CSV（`附录` 有全格式清单）。报告看结论，CSV 看明细。\n")
 
-    L.append("\n## 一、检索概要\n")
-    L.append("| 项目 | 数值 |")
+    # 检索目标（按模式推断，帮助用户确认本次检索方向是否正确）
+    goal = ("医学循证检索：优先 RCT/Meta/系统综述/指南等高级别证据，服务临床决策或证据梳理"
+            if meta.get('mode') == 'pharma' else
+            "全科文献调研：全学科覆盖，兼顾中外文，服务课题调研或行业研究")
+    L.append(f"\n## 一、检索概要\n")
+    L.append(f"- **检索目标**：{goal}")
+    L.append(f"- **检索词**：{query}" + (f" → 英文 `{meta['en_query']}`" if meta.get('en_query') and meta['en_query'] != query else "（中英同词）"))
+    L.append("\n| 项目 | 数值 |")
     L.append("|---|---|")
-    L.append(f"| 检索词（中文） | {query} |")
-    if meta.get('en_query') and meta['en_query'] != query:
-        L.append(f"| 检索词（英文） | {meta['en_query']} |")
     L.append(f"| 命中文献总数 | **{len(all_papers)} 篇**（中文 {len(zh_papers)} / 英文 {len(en_papers)}）|")
     if n_pmid:
         L.append(f"| 含 PMID（可溯源） | {n_pmid} 篇 |")
@@ -146,6 +150,9 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
         L.append(f"**{i}. {p['title']}**（{score}分）")
         L.append(f"   - {authors}{et_al}｜{p.get('venue','') or '来源未标注'}｜{p.get('year','')}{pmid}{doi}")
         L.append(f"   - 推荐理由：{reason}")
+        abstract = (p.get('abstract') or '').replace('\n', ' ')
+        if abstract:
+            L.append(f"   - 摘要：{abstract[:120]}{'…' if len(abstract) > 120 else ''}")
         if p.get('url'):
             L.append(f"   - 链接：{p['url']}")
         L.append("")
