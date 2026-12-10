@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """
 万方数据搜索（使用万方数据开放平台 API）
-官方接口文档：https://github.com/wanfangdata/wfdata-open-skills
-独立实现，不依赖外部技能
+接口文档：https://github.com/wanfangdata/wfdata-open-skills（实际返回结构与官方文档有出入，以下按实测口径解析）
 
-API 端点: http://api.wfdata.com/openwanfang/getQuery
+API 端点: https://api.wfdata.com/openwanfang/getQuery（必须 https，http 返回 400）
 需要设置环境变量：WANFANG_APP_KEY（或放置 .env 文件）
 获取方式：https://ai.wfdata.com/ 登录后自助创建 APPKEY
+
+实测返回结构（2026-12-10）:
+  顶层: documents / numFound / nextCursorMark / highlightResults
+  documents[]: { resourceType: "Periodical"|"Thesis", uid, fields: {}, <resourceType 同名键>: {元数据82键} }
+  元数据: Title[中,英] Creator[] PublishYear PeriodicalTitle Abstract[0] Keywords[] CitedCount DOI CorePeriodical
 """
 
 import requests
@@ -14,6 +18,7 @@ import sys
 import argparse
 import os
 import json
+import time
 from pathlib import Path
 
 def load_env():
@@ -28,15 +33,90 @@ def load_env():
                         os.environ['WANFANG_APP_KEY'] = key
                     break
 
-def _field(doc_fields, *names):
-    """从 fields 键值对中按候选键名取值"""
+def _one(meta, *names):
+    """从元数据按键名取单值（数组取首元素）"""
     for n in names:
-        v = doc_fields.get(n)
+        v = meta.get(n)
         if v:
             if isinstance(v, list):
                 v = v[0] if v else ''
-            return str(v)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            elif not isinstance(v, str):
+                return v
     return ''
+
+def _query_collection(app_key, collection, query, rows, start):
+    """查询单个 collection，返回 documents 列表"""
+    url = "https://api.wfdata.com/openwanfang/getQuery"
+    payload = {
+        'collections': [collection],
+        'query': query,
+        'sort': {'sort_name': 'OfflineScore'},
+        'rows': min(rows, 50),
+        'start': start,
+    }
+    last_err = None
+    for attempt in range(3):
+        try:
+            r = requests.post(url, json=payload, headers={'X-App-Key': app_key}, timeout=30)
+            if r.status_code == 200:
+                return r.json().get('documents', []) or []
+            last_err = f"HTTP {r.status_code}: {r.text[:120]}"
+            break  # 4xx 不重试
+        except Exception as e:
+            last_err = str(e)
+            time.sleep(1 + attempt)
+    print(f"万方 {collection} 查询失败: {last_err}", file=sys.stderr)
+    return []
+
+def _parse_doc(doc):
+    """解析单条 document 为统一 paper dict"""
+    rt = doc.get('resourceType', '')
+    meta = doc.get(rt) or doc.get('fields') or {}
+    if not meta:
+        return None
+    # 标题：数组 [中文, 英文]
+    titles = meta.get('Title') or []
+    titles = [t for t in titles if isinstance(t, str) and t.strip()]
+    title = titles[0] if titles else ''
+    if not title:
+        return None
+    # 作者
+    authors = [a.strip() for a in (meta.get('Creator') or []) if isinstance(a, str) and a.strip()]
+    # 年份
+    year = _one(meta, 'PublishYear', 'Year')
+    if isinstance(year, str) and year[:4].isdigit():
+        year = int(year[:4])
+    elif not isinstance(year, int):
+        year = None
+    # 引用数
+    cited = _one(meta, 'CitedCount', 'CitedByCount')
+    citations = int(cited) if isinstance(cited, (int, str)) and str(cited).isdigit() else 0
+    # 核心期刊标记
+    core = _one(meta, 'CorePeriodical')
+    # 详情页：期刊 Id=hnlgdxxb202602009，学位论文 Id=D04101405
+    doc_id = _one(meta, 'Id')
+    slug = {'Periodical': 'periodical', 'Thesis': 'thesis', 'Conference': 'conference',
+            'Patent': 'patent', 'Standard': 'standard'}.get(rt, 'periodical')
+    url = f"https://d.wanfangdata.com.cn/{slug}/{doc_id}" if doc_id else ''
+
+    paper = {
+        'title': title,
+        'title_en': titles[1] if len(titles) > 1 else '',
+        'authors': authors,
+        'year': year,
+        'citations': citations,
+        'venue': _one(meta, 'PeriodicalTitle', 'DegreeGrantUnit', 'Organization') or ('学位论文' if rt == 'Thesis' else ''),
+        'abstract': _one(meta, 'Abstract', 'Summary'),
+        'keywords': '; '.join(k for k in (meta.get('Keywords') or []) if isinstance(k, str)),
+        'doi': _one(meta, 'DOI'),
+        'url': url,
+        'source': '万方',
+        'resource_type': rt,
+        'is_core': bool(core and str(core).upper() not in ('NA', 'FALSE', '0', '')),
+    }
+    return paper
 
 def search_wanfang(query: str, rows: int = 50, start: int = 0, collections: list = None) -> list:
     """
@@ -44,85 +124,37 @@ def search_wanfang(query: str, rows: int = 50, start: int = 0, collections: list
 
     Args:
         query: 检索关键词（支持 PQ 表达式，如 "标题:人工智能 AND 年份:[2020 TO *]"）
-        rows: 返回结果数量（官方建议不超过 50）
+        rows: 返回结果数量上限（混合类型时期刊:学位论文≈7:3）
         start: 起始位置（分页）
-        collections: 文献类型，默认中文期刊+学位论文
+        collections: 文献类型，默认中文期刊+学位论文；混合查询实测只回首个类型，故拆分请求合并
     """
-    load_env()  # 自动加载 .env
+    load_env()
     app_key = os.getenv('WANFANG_APP_KEY')
     if not app_key:
         print("⚠️ 未设置 WANFANG_APP_KEY，跳过万方源（获取：https://ai.wfdata.com/ 自助创建 APPKEY）", file=sys.stderr)
         return []
 
     if collections is None:
-        # 中文场景默认：中文期刊 + 学位论文（万方的学位论文库是相对百度学术的增量价值）
-        collections = ["OpenPeriodicalChi", "OpenThesis"]
-
-    url = "http://api.wfdata.com/openwanfang/getQuery"
-    headers = {'Content-Type': 'application/json', 'X-App-Key': app_key}
-    payload = {
-        'collections': collections,
-        'query': query,
-        'returned_fields': ['Title', 'Id', 'PublishYear', 'Abstract', 'Author', 'AuthorOrgan', 'Periodical', 'Keywords', 'DOI', 'URL', 'CitedCount'],
-        'sort': {'sort_name': 'OfflineScore'},
-        'rows': min(rows, 50),
-        'start': start,
-    }
+        collections = ['OpenPeriodicalChi', 'OpenThesis']
 
     papers = []
-    try:
-        response = requests.post(url, json=payload, headers=headers, timeout=30)
-        if response.status_code != 200:
-            print(f"万方搜索失败 HTTP {response.status_code}: {response.text[:150]}", file=sys.stderr)
-            return []
-        result = response.json()
-        documents = result.get('documents', []) or []
+    if len(collections) == 1:
+        docs = _query_collection(app_key, collections[0], query, rows, start)
+        papers = [p for p in (_parse_doc(d) for d in docs) if p]
+    else:
+        # 混合类型按 7:3 配额分查（期刊为主，学位论文补深度）
+        n_main = max(1, round(rows * 0.7))
+        n_sub = max(1, rows - n_main)
+        for col, n in [(collections[0], n_main), (collections[1], n_sub)]:
+            docs = _query_collection(app_key, col, query, n, start)
+            papers.extend(p for p in (_parse_doc(d) for d in docs) if p)
 
-        for doc in documents:
-            f = doc.get('fields', {}) or {}
-            # 年份
-            year = None
-            year_str = _field(f, 'PublishYear', 'Year', '年份')
-            if year_str[:4].isdigit():
-                year = int(year_str[:4])
-            # 作者（可能是分号/逗号分隔字符串）
-            authors_raw = _field(f, 'Author', 'Authors', '作者')
-            authors = [a.strip() for a in authors_raw.replace(';', ',').split(',') if a.strip()] if authors_raw else []
-            # 引用数
-            cited = _field(f, 'CitedCount', 'Cited', '被引')
-            citations = int(cited) if cited.isdigit() else 0
-            # URL：优先返回的 URL 字段，兜底按 Id 构造详情页
-            link = _field(f, 'URL', 'Url')
-            doc_id = _field(f, 'Id', 'ID')
-            if not link and doc_id:
-                res_type = doc.get('resource_type', 'Periodical')
-                link = f"https://d.wanfangdata.com.cn/periodical/{doc_id}" if res_type == 'Periodical' else f"https://d.wanfangdata.com.cn/{res_type.lower()}/{doc_id}"
-
-            paper = {
-                'title': _field(f, 'Title', '标题'),
-                'authors': authors,
-                'year': year,
-                'citations': citations,
-                'venue': _field(f, 'Periodical', 'Source', '刊名'),
-                'abstract': _field(f, 'Abstract', '摘要'),
-                'keywords': _field(f, 'Keywords', '关键词'),
-                'doi': _field(f, 'DOI'),
-                'url': link,
-                'source': '万方',
-                'resource_type': doc.get('resource_type', ''),
-            }
-            if paper['title']:
-                papers.append(paper)
-
-        return papers
-    except Exception as e:
-        print(f"万方搜索失败：{e}", file=sys.stderr)
-        return []
+    return papers
 
 def main():
     parser = argparse.ArgumentParser(description='万方数据搜索')
     parser.add_argument('--query', required=True, help='搜索关键词（支持 PQ 表达式）')
-    parser.add_argument('--rows', type=int, default=50, help='返回结果数量（≤50）')
+    parser.add_argument('--rows', type=int, default=50, help='返回结果数量（≤50/次）')
     parser.add_argument('--start', type=int, default=0, help='起始位置')
     parser.add_argument('--collections', default=None, help='文献类型，逗号分隔，如 OpenPeriodicalChi,OpenThesis')
     parser.add_argument('--json', action='store_true', help='输出 JSON 格式')
@@ -137,7 +169,9 @@ def main():
         print(f"🔍 正在搜索万方数据：{args.query}")
         print(f"✅ 找到 {len(papers)} 篇论文")
         for i, paper in enumerate(papers, 1):
-            print(f"\n[{i}] {paper['title']}")
+            core_mark = '《核心》' if paper.get('is_core') else ''
+            type_mark = '[学位]' if paper.get('resource_type') == 'Thesis' else ''
+            print(f"\n[{i}]{type_mark}{core_mark} {paper['title']}")
             if paper['authors']:
                 print(f"    作者：{', '.join(paper['authors'][:3])}{'...' if len(paper['authors']) > 3 else ''}")
             if paper['year']:
@@ -146,10 +180,9 @@ def main():
                 print(f" | 引用：{paper['citations']}", end='')
             print()
             if paper['venue']:
-                print(f"    期刊：{paper['venue']}")
-            if paper.get('abstract'):
-                abstract = paper['abstract'][:150] + '...' if len(paper['abstract']) > 150 else paper['abstract']
-                print(f"    摘要：{abstract}")
+                print(f"    来源：{paper['venue']}")
+            if paper.get('keywords'):
+                print(f"    关键词：{paper['keywords'][:80]}")
             if paper.get('url'):
                 print(f"    URL: {paper['url']}")
 
