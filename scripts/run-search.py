@@ -403,6 +403,63 @@ def load_existing_results(query):
             continue
     return None
 
+def quality_gate(zh_papers, en_papers, query):
+    """
+    质量闸：进入保存/导出前的三道过滤
+    A) 语言一致性：英文池只留英文标题，中文池只留中文标题（跨语言错配=检索无效证据）
+    B) 元数据完整性：title 必有 + (year/venue/abstract/keywords/doi 至少2项)，venue='Unknown' 归空
+    C) 噪声排除：书评（评《…》/书评）、无作者无年份无来源的三无记录
+    返回 (zh, en, stats)
+    """
+    stats = {'zh_in': len(zh_papers), 'en_in': len(en_papers),
+             'dropped': {'lang_mismatch': 0, 'thin_metadata': 0, 'noise': 0}}
+    NOISE_PATTERNS = ('评《', '书评', '读《', '荐书')
+
+    def _has_zh(text):
+        return sum(1 for c in (text or '') if '一' <= c <= '鿿') > 1
+
+    def _clean(p):
+        if p.get('venue') in ('Unknown', 'unknown'):
+            p['venue'] = ''
+        return p
+
+    def _keep(p, expect_zh):
+        title = p.get('title') or ''
+        if not title:
+            return False, 'thin_metadata'
+        # C) 噪声
+        if any(pat in title for pat in NOISE_PATTERNS):
+            return False, 'noise'
+        # A) 语言一致性
+        is_zh = _has_zh(title)
+        if is_zh != expect_zh:
+            return False, 'lang_mismatch'
+        # B) 元数据完整性：除标题外至少 2 项实质内容
+        filled = sum(1 for f in ('year', 'venue', 'abstract', 'keywords', 'doi', 'pmid', 'authors') if p.get(f))
+        if filled < 2:
+            return False, 'thin_metadata'
+        return True, None
+
+    zh_out, en_out = [], []
+    for p in zh_papers:
+        ok, why = _keep(p, expect_zh=True)
+        if ok: zh_out.append(_clean(p))
+        else: stats['dropped'][why] += 1
+    for p in en_papers:
+        ok, why = _keep(p, expect_zh=False)
+        if ok: en_out.append(_clean(p))
+        else: stats['dropped'][why] += 1
+
+    # 翻译失败检测：英文池被大量语言错配过滤 → 提示检索词翻译有问题
+    if stats['en_in'] > 20 and stats['dropped']['lang_mismatch'] > stats['en_in'] * 0.5:
+        print(f"   ⚠️ 英文池 {stats['dropped']['lang_mismatch']}/{stats['en_in']} 条为中文标题——中文词未成功翻译，英文源检索基本无效")
+
+    total_drop = sum(stats['dropped'].values())
+    if total_drop:
+        print(f"   🧹 质量闸: 丢弃 {total_drop} 条"
+              f"（语言错配 {stats['dropped']['lang_mismatch']} / 元数据过薄 {stats['dropped']['thin_metadata']} / 噪声 {stats['dropped']['noise']}）")
+    return zh_out, en_out, stats
+
 def search_more_zh(query, existing_zh, target_total=200):
     """搜索更多中文文献"""
     current = len(existing_zh)
@@ -633,6 +690,10 @@ def main():
             print("   🏥 检测到医学关键词，追加 PubMed")
             en_papers = search_pubmed_dimensions(query, 100) + en_papers
         print(f"   📊 英文总计: {len(en_papers)} 篇\n")
+
+    # 质量闸（保存/导出前过滤）
+    print("\n🚪 质量闸:")
+    zh_papers, en_papers, qstats = quality_gate(zh_papers, en_papers, query)
 
     # 汇总
     print("="*60)
