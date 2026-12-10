@@ -118,15 +118,16 @@ def _parse_doc(doc):
     }
     return paper
 
-def search_wanfang(query: str, rows: int = 50, start: int = 0, collections: list = None) -> list:
+def search_wanfang(query: str, rows: int = 50, start: int = 0, collections: list = None, years: int = None) -> list:
     """
     万方数据文献检索
 
     Args:
-        query: 检索关键词（支持 PQ 表达式，如 "标题:人工智能 AND 年份:[2020 TO *]"）
+        query: 检索关键词（支持 PQ 表达式，如 "(GLP-1 OR 司美格鲁肽) AND PublishYear:[2022 TO 2026]"）
         rows: 返回结果数量上限（混合类型时期刊:学位论文≈7:3）
         start: 起始位置（分页）
         collections: 文献类型，默认中文期刊+学位论文；混合查询实测只回首个类型，故拆分请求合并
+        years: 回溯年限（自动追加 AND PublishYear:[start TO now]，query 已含年份时不重复加）
     """
     load_env()
     app_key = os.getenv('WANFANG_APP_KEY')
@@ -136,6 +137,11 @@ def search_wanfang(query: str, rows: int = 50, start: int = 0, collections: list
 
     if collections is None:
         collections = ['OpenPeriodicalChi', 'OpenThesis']
+
+    if years and 'PublishYear' not in query and '年份' not in query:
+        from datetime import datetime
+        this_year = datetime.now().year
+        query = f"({query}) AND PublishYear:[{this_year - years + 1} TO {this_year}]"
 
     papers = []
     if len(collections) == 1:
@@ -156,12 +162,13 @@ def main():
     parser.add_argument('--query', required=True, help='搜索关键词（支持 PQ 表达式）')
     parser.add_argument('--rows', type=int, default=50, help='返回结果数量（≤50/次）')
     parser.add_argument('--start', type=int, default=0, help='起始位置')
+    parser.add_argument('--years', type=int, default=None, help='回溯年限（追加 PublishYear 过滤）')
     parser.add_argument('--collections', default=None, help='文献类型，逗号分隔，如 OpenPeriodicalChi,OpenThesis')
     parser.add_argument('--json', action='store_true', help='输出 JSON 格式')
     args = parser.parse_args()
 
     collections = args.collections.split(',') if args.collections else None
-    papers = search_wanfang(args.query, args.rows, args.start, collections)
+    papers = search_wanfang(args.query, args.rows, args.start, collections, args.years)
 
     if args.json:
         print(json.dumps(papers, ensure_ascii=False))
