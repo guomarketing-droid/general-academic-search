@@ -124,9 +124,25 @@ def _parse_xml(content) -> list:
         keywords = [mh.findtext('DescriptorName') for mh in article.findall('.//MeshHeading')]
         kw_str = '; '.join(k for k in keywords if k)
 
+        # 通讯作者：取含 email 的 affiliation（PubMed 常规在最后作者名下）
+        corr, corr_aff, corr_email = '', '', ''
+        for au in article.findall('.//Author'):
+            aff_el = au.find('.//AffiliationInfo/Affiliation')
+            if aff_el is not None and aff_el.text and '@' in aff_el.text:
+                ln2, fn2 = au.find('LastName'), au.find('ForeName')
+                corr = f"{fn2.text} {ln2.text}" if ln2 is not None and fn2 is not None else (ln2.text if ln2 is not None else '')
+                aff_txt = aff_el.text.strip()
+                import re as _re
+                em = _re.search(r'[\w.+-]+@[\w.-]+', aff_txt)
+                corr_email = em.group(0) if em else ''
+                corr_aff = aff_txt.split('(')[0].strip()
+                break
         papers.append({
             'title': title,
             'authors': authors,
+            'corr': corr,
+            'corr_aff': corr_aff,
+            'corr_email': corr_email,
             'year': year,
             'citations': 0,  # PubMed API 不提供引用数
             'venue': venue,
