@@ -4,10 +4,74 @@
 报告结构：检索概要 → 策略与来源 → 结果统计 → 质量闸 → 重点文献TOP5 → 全文获取 → 下一步建议 → 附录
 """
 
+import re
 import time
 import json
 from pathlib import Path
 from collections import Counter
+
+def summarize_topics(papers, n_topics=5, per_topic=2):
+    """主题聚类综述：关键词频次定主题锚，每主题取代表文献+结论句（规则式，无LLM依赖）"""
+    kw_papers = {}
+    for p in papers:
+        kws = [k.strip() for k in re.split(r'[;；]', p.get('keywords') or '') if k.strip() and len(k.strip()) >= 2]
+        for k in kws:
+            kw_papers.setdefault(k, []).append(p)
+    stop = {'humans', 'animals', 'china', '中国', 'review', 'male', 'female', 'adult'}
+    ranked = sorted(kw_papers.items(), key=lambda x: -len(x[1]))
+    topics, used = [], set()
+    for kw, plist in ranked:
+        if kw.lower() in stop or len(topics) >= n_topics:
+            continue
+        reps = sorted([p for p in plist if id(p) not in used], key=lambda p: -paper_score(p)[0])[:per_topic]
+        if not reps:
+            continue
+        used.update(id(p) for p in reps)
+        topics.append((kw, len(plist), reps))
+    return topics
+
+def conclusion_sentence(paper):
+    """从摘要提取结论句：中文'结论/综上所述'后；英文 CONCLUSIONS: 后；兜底摘要前150字"""
+    ab = paper.get('abstract') or ''
+    if not ab:
+        return ''
+    m = re.search(r'(结论[：:]?|综上所述)(.{0,200}?)。', ab)
+    if m:
+        s = m.group(2).strip()
+        return (s[:180] + '…') if len(s) > 180 else s
+    # 中文兜底：含"表明/显示/提示"的句子
+    for sent in re.split(r'[。；]', ab):
+        if any(k in sent for k in ('表明', '显示', '提示')) and 15 < len(sent) < 200:
+            return sent.strip()
+    m = re.search(r'CONCLUSIONS?:\s*([^.]{0,180})', ab, re.I)
+    if m:
+        return m.group(1).strip()[:180]
+    return ab[:150]
+
+def add_hyperlink(paragraph, url, text, font_size=None, bold=False):
+    from docx.shared import Pt as _Pt
+    if font_size is None:
+        font_size = _Pt(11 if bold else 9.5)
+    """docx 真超链接（外部关系+XML），路径用 as_uri() 保证中文路径可打开"""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    part = paragraph.part
+    r_id = part.relate_to(url, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", is_external=True)
+    hl = OxmlElement('w:hyperlink')
+    hl.set(qn('r:id'), r_id)
+    run = OxmlElement('w:r')
+    rPr = OxmlElement('w:rPr')
+    color = OxmlElement('w:color'); color.set(qn('w:val'), '1F4E79'); rPr.append(color)
+    u = OxmlElement('w:u'); u.set(qn('w:val'), 'single'); rPr.append(u)
+    sz = OxmlElement('w:sz'); sz.set(qn('w:val'), str(int(font_size.pt * 2))); rPr.append(sz)
+    if bold:
+        b = OxmlElement('w:b'); rPr.append(b)
+    rf = OxmlElement('w:rFonts'); rf.set(qn('w:ascii'), 'Times New Roman'); rf.set(qn('w:eastAsia'), '宋体'); rPr.append(rf)
+    run.append(rPr)
+    t = OxmlElement('w:t'); t.text = text; run.append(t)
+    hl.append(run)
+    paragraph._p.append(hl)
+    return hl
 
 EVIDENCE_WEIGHT = [
     (('meta-analysis', 'meta分析', '荟萃分析'), 1.0, 'Meta分析'),
@@ -27,15 +91,38 @@ def evidence_info(paper):
             return weight, label
     return OTHER_WEIGHT, None
 
+TOP_JOURNALS = ('new england journal', 'nejm', 'the lancet', 'lancet', 'jama', 'british medical journal',
+                 'annals of internal medicine', 'nature', 'cell', 'bmj', 'european heart journal',
+                 'journal of clinical oncology', 'the lancet. diabetes')
+
+def journal_authority(paper):
+    """期刊权威度：中文核心=1.0；国际顶刊=1.0；PubMed 收录=0.6；其他=0.3"""
+    if paper.get('is_core'):
+        return 1.0
+    venue = (paper.get('venue') or '').lower()
+    if any(t in venue for t in TOP_JOURNALS):
+        return 1.0
+    if paper.get('source') == 'PubMed':
+        return 0.6
+    return 0.3
+
+def is_milestone(paper):
+    """里程碑研究：国际顶刊 × 高等级证据（RCT/Meta/SR）"""
+    venue = (paper.get('venue') or '').lower()
+    ev_w, _ = evidence_info(paper)
+    return any(t in venue for t in TOP_JOURNALS) and ev_w >= 0.9
+
 def paper_score(paper):
-    """重点文献评分（可解释的规则分，非黑箱）"""
+    """重点文献评分（修复英文文献结构性低估：PubMed 无引用字段按证据等级补偿）"""
     ev_w, ev_label = evidence_info(paper)
     citations = paper.get('citations') or 0
-    cit_score = min(citations / 50, 1.0)
+    cit_score = min(citations / 50, 1.0) if citations > 0 else ev_w * 0.8
     year = paper.get('year') or 0
     recency = 1.0 if year >= 2024 else (0.7 if year >= 2020 else (0.4 if year else 0.2))
-    core = 1.0 if paper.get('is_core') else 0.0
-    score = round((cit_score * 0.3 + ev_w * 0.3 + recency * 0.2 + core * 0.2) * 100)
+    jauth = journal_authority(paper)
+    score = round((cit_score * 0.3 + ev_w * 0.3 + recency * 0.2 + jauth * 0.2) * 100)
+    if is_milestone(paper):
+        score = min(100, score + 8)
     return score, ev_label
 
 def top_papers(papers, n=5):
@@ -58,6 +145,8 @@ def top_papers(papers, n=5):
             reasons.append('最新研究')
         if p.get('pmid'):
             reasons.append(f"PMID:{p['pmid']}")
+        if any(t in (p.get('venue') or '').lower() for t in TOP_JOURNALS):
+            reasons.append('国际顶刊')
         scored.append((score, p, '、'.join(reasons) or '主题相关'))
     scored.sort(key=lambda x: -x[0])
     return scored[:n]
@@ -88,7 +177,7 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
     n_core = sum(1 for p in all_papers if p.get('is_core'))
     n_pmid = sum(1 for p in all_papers if p.get('pmid'))
 
-    tops = top_papers(all_papers, 5)
+
     q = meta.get('quality_stats', {})
     dropped = q.get('dropped', {})
 
@@ -122,12 +211,13 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
         L.append("- 英文：OpenAlex（全学科覆盖）→ Semantic Scholar → arXiv（预印本）")
         L.append("- 中文：百度学术 → 万方 → Crossref（DOI 校验）")
     zh_expr = meta.get('zh_query') or ''
+    en_label = 'PubMed' if meta.get('mode') == 'pharma' else 'OpenAlex'
     yr = meta.get('years', 10)
     this_year = time.localtime().tm_year
     L.append(f"{chr(10)}**实际检索式**{chr(10)}")
     if zh_expr:
         L.append(f'- 中文·万方：`{zh_expr}`')
-    L.append(f"- 英文·PubMed：`{meta.get('en_query', '')}`")
+    L.append(f"- 英文·{en_label}：`{meta.get('en_query', '')}`")
     L.append(f'- 年份限定：{this_year - yr + 1}-{this_year}（近 {yr} 年）')
     L.append(f"\n| 来源 | 篇数 | 占比 |\n|---|---|---|")
     L.extend(_fmt_dist(src_counter))
@@ -141,12 +231,36 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
     for k, v in ev_counter.most_common():
         L.append(f"| {k} | {v} |")
 
-    L.append("\n## 四、质量闸报告\n")
-    total_in = q.get('zh_in', len(zh_papers)) + q.get('en_in', len(en_papers))
-    total_drop = sum(dropped.values())
-    L.append(f"- 进入闸门 {total_in} 条，丢弃 {total_drop} 条，保留 {len(all_papers)} 条（保留率 {100*len(all_papers)//max(1,total_in)}%）")
-    if total_drop:
-        L.append(f"- 丢弃原因：语言错配 {dropped.get('lang_mismatch',0)} / 元数据过薄 {dropped.get('thin_metadata',0)} / 书评噪声 {dropped.get('noise',0)}")
+    # 四、文献内容综述（AI 关键词聚类+摘要结论）
+    tops = top_papers(all_papers, 5)
+    topics = summarize_topics(all_papers)
+    L.append("\n## 四、文献内容综述\n")
+    if meta.get('ai_summary'):
+        for _para in meta['ai_summary'].split("\n\n"):
+            _para = _para.strip()
+            if _para:
+                L.append(_para)
+                L.append("")
+    else:
+        L.append("> 由智能体基于文献关键词聚类与摘要结论自动生成，帮助快速把握检索结果的主要研究方向与观点。")
+    zh_top = sum(1 for p in all_papers if any('一' <= c <= '鿿' for c in (p.get('title') or '')))
+    if not meta.get('ai_summary'):
+        L.append(f"**总览**：本批文献共 {len(all_papers)} 篇（中文 {zh_top} / 外文 {len(all_papers)-zh_top}），"
+                 f"以近三年研究为主体，证据类型覆盖 " + "、".join(f"{k} {v} 篇" for k, v in ev_counter.most_common(3)) +
+                 "。以下按研究主题归纳主要发现。")
+        if topics:
+            for ti, (kw, n, reps) in enumerate(topics, 1):
+                L.append(f"**{ti}. {kw}**（相关 {n} 篇）")
+                for p in reps:
+                    concl = conclusion_sentence(p)
+                    venue = (p.get('venue') or '').strip() or '来源未标注'
+                    line = f"- 《{p['title'][:60]}》（{venue} {p.get('year','')}）"
+                    if concl:
+                        line += f"：{concl}"
+                    L.append(line)
+                L.append("")
+        else:
+            L.append("（文献未提供关键词，无法聚类综述；可查看重点文献推荐与文献清单摘要列。）")
 
     L.append("\n## 五、重点文献推荐（TOP5）\n")
     L.append("评分 = 被引(30%) + 证据等级(30%) + 时效(20%) + 核心期刊(20%)，规则透明可解释。\n")
@@ -155,17 +269,28 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
         et_al = ' 等' if len(p.get('authors') or []) > 1 else ''
         pmid = f"｜PMID:{p['pmid']}" if p.get('pmid') else ''
         doi = f"｜DOI:{p['doi']}" if p.get('doi') else ''
-        L.append(f"**{i}. {p['title']}**（{score}分）")
-        L.append(f"   - {authors}{et_al}｜{p.get('venue','') or '来源未标注'}｜{p.get('year','')}{pmid}{doi}")
+        _t5 = p['title']
+        if p.get('url'):
+            L.append(f"**{i}. [{_t5}]({p['url']})**（{score}分）")
+        else:
+            L.append(f"**{i}. {_t5}**（{score}分）")
         L.append(f"   - 推荐理由：{reason}")
-        abstract = (p.get('abstract') or '').replace('\n', ' ')
+        L.append(f"   - {authors}{et_al}｜{p.get('venue','') or '来源未标注'}｜{p.get('year','')}{pmid}{doi}")
+        abstract = (p.get('abstract') or '').replace(' \n', ' ')
         if abstract:
-            L.append(f"   - 摘要：{abstract[:120]}{'…' if len(abstract) > 120 else ''}")
+            L.append(f"   - 摘要：{abstract[:300]}{'…' if len(abstract) > 300 else ''}")
         if p.get('url'):
             L.append(f"   - 链接：{p['url']}")
         L.append("")
 
-    L.append("## 六、全文获取\n")
+    L.append("## 六、获取全文")
+    L.append("")
+    L.append("以上文献如需原文，建议按以下顺序获取：")
+    L.append("")
+    L.append("1. **智能体免费下载（推荐优先尝试）**：回到智能体对话，输入「**帮助我下载原文**」——智能体将通过 ArXiv、Unpaywall、Europe PMC 等多个开放获取渠道，自动为文献探测并下载合法免费的 PDF 全文，无需任何费用。")
+    L.append("")
+    L.append("2. **官方渠道获取**：若智能体提示无法免费获取（该文献在出版商付费墙内），可点击文献清单（csv）中的链接直达文献页面，通过期刊官网、所在机构图书馆订阅，或联系通讯作者获取全文。")
+    L.append("")
     L.append("```bash")
     L.append("# 对本报告 TOP5 批量探测免费全文（十级OA决策树：ArXiv→Unpaywall→OpenAlex→EuropePMC…）")
     doilist = ','.join(p.get('doi') for _, p, _ in tops if p.get('doi'))
@@ -180,23 +305,28 @@ def generate_report(query, zh_papers, en_papers, meta, out_dir):
     L.append("\n## 七、下一步可选操作\n")
     L.append("| 操作 | 方式 |")
     L.append("|---|---|")
+    L.append("| 写综述初稿 | 直接告诉 AI：撰写综述（基于本报告与文献清单） |")
     L.append("| 扩充文献到 200+ 篇 | `python scripts/run-search.py \"{}\" --continue` |".format(query))
-    L.append("| 下载重点文献全文 | 见「六、全文获取」命令 |")
+    L.append("| 获取文献全文 | 见「六、获取全文」，或直接说「帮助我下载原文」 |")
     L.append("| 查看某篇详情/摘要 | 打开 CSV 按行查看，或把 PMID/DOI 发给我 |")
     L.append("| 换角度再检索 | 换关键词重跑，或加 `--general/--pharma` 切换模式 |")
     L.append("| 导入文献管理软件 | `.ris` → NoteExpress/EndNote；`.bib` → Zotero |")
-    L.append("| 写文献综述初稿 | 把本报告 + CSV 发给我，按重点文献展开 |")
     if meta.get('wanfang_calls'):
         L.append("")
         L.append(f"> 💰 本次共调用万方 API **{meta['wanfang_calls']} 次**（免费额度内零成本；额度可在 [ai.wfdata.com](https://ai.wfdata.com/) 控制台查看）")
 
     L.append("\n## 附录：交付文件清单\n")
-    L.append("| 文件 | 说明 |")
+    L.append("| 文件（点击打开） | 说明 |")
     L.append("|---|---|")
     for ext, fp in (meta.get('export_files') or {}).items():
         label = {'csv': '文献清单 CSV（Excel 直开）', 'xlsx': '文献清单 Excel（带格式）',
                  'bib': 'BibTeX（Zotero）', 'gbt': 'GB/T 7714（中文投稿）', 'ris': 'RIS（NoteExpress/EndNote）'}.get(ext, ext)
-        L.append(f"| `{Path(fp).name}` | {label} |")
+        try:
+            uri = Path(fp).resolve().as_uri()
+        except Exception:
+            uri = ''
+        name = Path(fp).name if str(fp) else label
+        L.append(f"| [{name}]({uri}) | {label} |" if uri else f"| {name} | {label} |")
     L.append(f"| `{Path(meta['json_file']).name if meta.get('json_file') else 'search-results-*.json'}` | 原始数据（含全部字段） |")
     L.append("| 本报告 | 检索过程与结论摘要 |")
 
@@ -222,46 +352,27 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
     n_core = sum(1 for p in all_papers if p.get('is_core'))
     n_pmid = sum(1 for p in all_papers if p.get('pmid'))
     tops = top_papers(all_papers, 5)
+    topics = summarize_topics(all_papers)
     q = meta.get('quality_stats', {})
     dropped = q.get('dropped', {})
     total_in = q.get('zh_in', len(zh_papers)) + q.get('en_in', len(en_papers))
     total_drop = sum(dropped.values())
 
-    THEME = RGBColor(0x00, 0x00, 0x00)  # 黑色标题（学术风）
     from docx.oxml.ns import qn
-
-    def _cjk(run, east='宋体', ascii_f='Times New Roman'):
-        """run 级显式中英文字体（防 Word 主题字体按字符回退→忽粗忽细）"""
-        run.font.name = ascii_f  # 写入 w:rFonts ascii/hAnsi
-        run._element.rPr.rFonts.set(qn('w:eastAsia'), east)
+    THEME = RGBColor(0x14, 0x14, 0x14)  # 近黑（Benchmark --text）
+    from docx_benchmark_style import (style_document, add_benchmark_table,
+                                      add_meta_line, _cjk, C_TEXT_MUTED, C_ACCENT)
 
     doc = Document()
-    # 样式级默认：正文宋体五号，标题黑体（学术规范）
-    normal = doc.styles['Normal']
-    normal.font.name = 'Times New Roman'
-    normal.font.size = Pt(10.5)
-    _rpr = normal.element.get_or_add_rPr()
-    _rf = _rpr.get_or_add_rFonts()
-    _rf.set(qn('w:eastAsia'), '宋体')
-    for _sname in ('Title', 'Heading 1', 'Heading 2'):
-        try:
-            _st = doc.styles[_sname]
-            _st.font.name = 'Times New Roman'
-            _strf = _st.element.get_or_add_rPr().get_or_add_rFonts()
-            _strf.set(qn('w:eastAsia'), '黑体')
-        except KeyError:
-            pass
+    style_document(doc)  # Benchmark 风格基础样式（宋体正文/黑体标题/Georgia 西文）
 
     # 标题
     h = doc.add_heading(f'文献检索报告：{query}', level=0)
     for run in h.runs:
         run.font.color.rgb = THEME
         _cjk(run, '黑体')
-    sub = doc.add_paragraph()
+    sub = add_meta_line(doc, f'{ts} · general-academic-search v2.7 · {meta.get("mode","")}模式 · 耗时 {meta.get("duration","?")}秒')
     sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = sub.add_run(f'{ts} · general-academic-search v2.2 · {meta.get("mode","")}模式 · 耗时 {meta.get("duration","?")}秒')
-    r.font.size = Pt(9)
-    r.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
 
     def section(title_text):
         hp = doc.add_heading(title_text, level=1)
@@ -270,20 +381,7 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
             _cjk(run, '黑体')
 
     def table(headers, rows):
-        t = doc.add_table(rows=1, cols=len(headers))
-        t.style = 'Table Grid'  # 黑白细线，学术排版
-        for i, htext in enumerate(headers):
-            cell = t.rows[0].cells[i]
-            cell.text = htext
-            for p in cell.paragraphs:
-                for run in p.runs:
-                    run.bold = True
-                    _cjk(run, '黑体')
-        for row in rows:
-            cells = t.add_row().cells
-            for i, v in enumerate(row):
-                cells[i].text = str(v)
-        return t
+        return add_benchmark_table(doc, headers, rows)  # Benchmark 风格：黑底米白表头+暖灰边框+斑马纹
 
     # 一、检索概要
     section('一、检索概要')
@@ -307,12 +405,13 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
         doc.add_paragraph('英文：OpenAlex（全学科覆盖）→ Semantic Scholar → arXiv（预印本）', style='List Bullet')
         doc.add_paragraph('中文：百度学术 → 万方 → Crossref（DOI 校验）', style='List Bullet')
     zh_expr = meta.get('zh_query') or ''
+    en_label = 'PubMed' if meta.get('mode') == 'pharma' else 'OpenAlex'
     yr = meta.get('years', 10)
     this_year = time.localtime().tm_year
     doc.add_paragraph('实际检索式', style='List Bullet')
     if zh_expr:
         doc.add_paragraph(f'中文·万方：{zh_expr}')
-        doc.add_paragraph(f"英文·PubMed：{meta.get('en_query', '')}")
+        doc.add_paragraph(f"英文·{en_label}：{meta.get('en_query', '')}")
         doc.add_paragraph(f'年份限定：{this_year - yr + 1}-{this_year}（近 {yr} 年）')
     table(['来源', '篇数', '占比'], [[k, v, f'{100*v//max(1,len(all_papers))}%'] for k, v in src_counter.most_common(8)])
 
@@ -323,22 +422,60 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
     doc.add_paragraph('证据类型分布', style='List Bullet')
     table(['证据类型', '篇数'], [[k, v] for k, v in ev_counter.most_common()])
 
-    # 四、质量闸
-    section('四、质量闸报告')
-    doc.add_paragraph(f'进入闸门 {total_in} 条，丢弃 {total_drop} 条，保留 {len(all_papers)} 条'
-                      f'（保留率 {100*len(all_papers)//max(1,total_in)}%）', style='List Bullet')
-    if total_drop:
-        doc.add_paragraph(f'丢弃原因：语言错配 {dropped.get("lang_mismatch",0)} / 元数据过薄 {dropped.get("thin_metadata",0)} / 书评噪声 {dropped.get("noise",0)}', style='List Bullet')
+    # 四、文献内容综述
+    section('四、文献内容综述')
+    if meta.get('ai_summary'):
+        from docx_benchmark_style import _cjk as _bs_cjk
+        for _para in meta['ai_summary'].split("\n\n"):
+            _para = _para.strip()
+            if not _para:
+                continue
+            _pp = doc.add_paragraph()
+            _pos = 0
+            _ast = chr(42) * 2
+            _pat = re.compile(re.escape(_ast) + '(.+?)' + re.escape(_ast))
+            for _m in _pat.finditer(_para):
+                if _m.start() > _pos:
+                    _r0 = _pp.add_run(_para[_pos:_m.start()])
+                    _bs_cjk(_r0)
+                _rb = _pp.add_run(_m.group(1))
+                _rb.bold = True
+                _bs_cjk(_rb, '黑体')
+                _pos = _m.end()
+            if _pos < len(_para):
+                _r1 = _pp.add_run(_para[_pos:])
+                _bs_cjk(_r1)
+    else:
+        doc.add_paragraph('由智能体基于文献关键词聚类与摘要结论自动生成，帮助快速把握主要研究方向与观点。')
+    if not meta.get('ai_summary'):
+        zh_top_dx = sum(1 for p in all_papers if any('一' <= c <= '鿿' for c in (p.get('title') or '')))
+        doc.add_paragraph(f'总览：本批文献共 {len(all_papers)} 篇（中文 {zh_top_dx} / 外文 {len(all_papers)-zh_top_dx}），证据类型覆盖 ' + "、".join(f"{k} {v} 篇" for k, v in ev_counter.most_common(3)) + '。以下按研究主题归纳主要发现。')
+    for ti, (kw, n, reps) in enumerate(topics, 1):
+        ph = doc.add_paragraph()
+        rr = ph.add_run(f'{ti}. {kw}（相关 {n} 篇）')
+        rr.bold = True
+        _cjk(rr, '黑体')
+        for p in reps:
+            concl = conclusion_sentence(p)
+            venue = (p.get('venue') or '').strip() or '来源未标注'
+            doc.add_paragraph(f"《{p['title'][:60]}》（{venue} {p.get('year','')}）" + (f"：{concl}" if concl else ""), style='List Bullet')
 
     # 五、重点文献 TOP5
     section('五、重点文献推荐（TOP5）')
     doc.add_paragraph('评分 = 被引(30%) + 证据等级(30%) + 时效(20%) + 核心期刊(20%)，规则透明可解释。')
     for i, (score, p, reason) in enumerate(tops, 1):
         pp = doc.add_paragraph()
-        rr = pp.add_run(f'{i}. {p["title"]}')
-        rr.bold = True
-        rr.font.size = Pt(11)
-        _cjk(rr, '黑体')
+        if p.get('url'):
+            _pre = pp.add_run(f'{i}. ')
+            _pre.bold = True
+            _cjk(_pre, '黑体')
+            add_hyperlink(pp, p['url'], p['title'], bold=True)
+        else:
+            rr = pp.add_run(f'{i}. {p["title"]}')
+            rr.bold = True
+            rr.font.size = Pt(11)
+            _cjk(rr, '黑体')
+        doc.add_paragraph(f'推荐理由：{reason}（{score} 分）', style='List Bullet')
         authors = (p.get('authors') or ['佚名'])[0]
         et_al = ' 等' if len(p.get('authors') or []) > 1 else ''
         meta_line = f'{authors}{et_al}｜{p.get("venue") or "来源未标注"}｜{p.get("year", "")}'
@@ -346,38 +483,74 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
             meta_line += f'｜PMID:{p["pmid"]}'
         if p.get('doi'):
             meta_line += f'｜DOI:{p["doi"]}'
-        doc.add_paragraph(meta_line).runs[0].font.size = Pt(9)
-        doc.add_paragraph(f'推荐理由：{reason}（{score} 分）', style='List Bullet')
+        mp = doc.add_paragraph()
+        mr = mp.add_run(meta_line)
+        mr.font.size = Pt(9)
+        _cjk(mr)
+        abstract = (p.get('abstract') or '').replace(chr(10), ' ')
+        if abstract:
+            ap = doc.add_paragraph()
+            ar = ap.add_run('摘要：' + abstract[:300] + ('…' if len(abstract) > 300 else ''))
+            ar.font.size = Pt(9.5)
+            _cjk(ar)
 
-    # 六、全文获取
-    section('六、全文获取')
-    doc.add_paragraph('外文 OA 全文：十级渠道自动探测（ArXiv→Unpaywall→OpenAlex→EuropePMC…），免费合法', style='List Bullet')
-    doc.add_paragraph('中文期刊全文：万方（APPKEY 月度免费额度内零成本）', style='List Bullet')
-    doilist = ','.join(p.get('doi') for _, p, _ in tops if p.get('doi'))
-    cmd = f'python scripts/download.py --doi "{doilist}"' if doilist else 'python scripts/download.py --file search-results/<本次结果>.json'
-    doc.add_paragraph(f'批量下载命令：{cmd}', style='List Bullet')
+    # 六、获取全文（以检索用户为中心）
+    section('六、获取全文')
+    doc.add_paragraph('以上文献如需原文，建议按以下顺序获取：')
+    p1 = doc.add_paragraph()
+    r1 = p1.add_run('1. 智能体免费下载（推荐优先尝试）：')
+    r1.bold = True
+    _cjk(r1)
+    p1.add_run('回到智能体对话，输入「')
+    rkey = p1.add_run('帮助我下载原文')
+    rkey.bold = True
+    _cjk(rkey)
+    p1.add_run('」——智能体将通过 ArXiv、Unpaywall、Europe PMC 等多个开放获取渠道，自动为文献探测并下载合法免费的 PDF 全文，无需任何费用。')
+    p2 = doc.add_paragraph()
+    r2 = p2.add_run('2. 官方渠道获取：')
+    r2.bold = True
+    _cjk(r2)
+    p2.add_run('若智能体提示无法免费获取（该文献在出版商付费墙内），可点击文献清单（csv）中的链接直达文献页面，通过期刊官网、所在机构图书馆订阅，或联系通讯作者获取全文。')
 
     # 七、下一步可选操作
     section('七、下一步可选操作')
-    for tip in [f'扩充文献：python scripts/run-search.py "{query}" --continue',
-                '下载全文：见「六、全文获取」命令，或对话中说「下载全文」',
+    for tip in ['写综述初稿：直接告诉 AI，撰写综述',
+                '获取全文：见「六、获取全文」，或直接说「帮助我下载原文」',
                 '查看详情：文献清单按行查看，或把 PMID/DOI 发给 AI',
-                '导入文献管理：.ris → NoteExpress/EndNote；.bib → Zotero',
-                '写综述初稿：把本报告 + 文献清单发给 AI 展开']:
+                f'扩充文献：python scripts/run-search.py "{query}" --continue',
+                '导入文献管理：.ris → NoteExpress/EndNote；.bib → Zotero']:
         doc.add_paragraph(tip, style='List Number')
     if meta.get('wanfang_calls'):
         note = doc.add_paragraph()
         nr = note.add_run(f'计费提示：本次调用万方 API {meta["wanfang_calls"]} 次（免费额度内零成本；额度在 ai.wfdata.com 控制台查看）')
         nr.font.size = Pt(9)
-        nr.font.color.rgb = RGBColor(0x88, 0x66, 0x00)
+        nr.font.color.rgb = C_ACCENT
 
     # 附录
     section('附录：交付文件清单')
-    table(['文件', '说明'], [
-        [Path(meta.get('report_docx', '')).name or '查询报告.docx', '查询报告（本文件）'],
-        [f'{query.replace(" ", "_")[:40]}_{time.strftime("%m%d")}.csv', '文献清单（15列全字段，Excel 直开）'],
-        ['*.ris / *.bib / *.xlsx', '可选增强（NoteExpress / Zotero / Excel 带格式）'],
-    ])
+    # 真超链接文件清单（点击即开；路径经 as_uri() 编码，中文路径已验证可打开）
+    files_meta = []  # 报告自身不列（用户已打开它）
+    files_meta.append((str(Path(out_dir) / f'{query.replace(" ", "_")[:40]}_{time.strftime("%m%d")}.csv'), '文献清单（15列全字段，Excel 直开）'))
+    for ext, fp in (meta.get('export_files') or {}).items():
+        if ext in ('report_docx', 'csv'):
+            continue
+        files_meta.append((fp, {'xlsx': '文献清单 Excel（带格式）', 'bib': 'BibTeX（Zotero）',
+                                'gbt': 'GB/T 7714（中文投稿）', 'ris': 'RIS（NoteExpress/EndNote）'}.get(ext, ext)))
+    for fp, label in files_meta:
+        para = doc.add_paragraph(style='List Bullet')
+        try:
+            # 同目录相对路径超链接（附录文件与报告同在 exports/，相对名免编码、Word 点击最稳）
+            if Path(fp).exists():
+                # 相对文件名链接：Word 按报告所在目录解析——本机点击有效，
+                # 整个 exports 目录打包转发给他人后点击同样有效（跨机器可移植）
+                add_hyperlink(para, Path(fp).name, Path(fp).name)
+            else:
+                para.add_run(f'{Path(fp).name}（文件不在本机，路径：{fp}）')
+        except Exception:
+            para.add_run(str(fp) or label)
+        tail = para.add_run(f' —— {label}')
+        from docx_benchmark_style import _cjk as _st_cjk
+        _st_cjk(tail)
 
     out = Path(out_dir) / f"{query.replace(' ', '_')[:40]}_报告_{time.strftime('%m%d')}.docx"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -396,11 +569,18 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
             rf.set(qn('w:hAnsi'), 'Times New Roman')
         if not rf.get(qn('w:eastAsia')):
             rf.set(qn('w:eastAsia'), '宋体')
-    try:
-        doc.save(str(out))
-    except PermissionError:
-        out = Path(out_dir) / f"{query.replace(' ', '_')[:40]}_报告_{time.strftime('%m%d')}_v2.docx"
-        doc.save(str(out))  # 原文件被 Word 占用时落 v2 版本
+    saved = False
+    for suffix in ('', '_v3', '_v4', '_v5'):
+        candidate = Path(out_dir) / f"{query.replace(' ', '_')[:40]}_报告_{time.strftime('%m%d')}{suffix}.docx"
+        try:
+            doc.save(str(candidate))
+            out = candidate
+            saved = True
+            break
+        except PermissionError:
+            continue  # 被 Word 占用则试下一个后缀
+    if not saved:
+        raise PermissionError('所有候选文件名均被占用，请关闭 Word 中的旧报告')
     return str(out)
 
 def print_dialog_summary(query, zh_papers, en_papers, meta, report_docx, report_md=''):
@@ -429,6 +609,7 @@ def print_dialog_summary(query, zh_papers, en_papers, meta, report_docx, report_
     if meta.get('en_query') and meta['en_query'] != query:
         print(f"  英文检索词：{meta['en_query']}")
     zh_expr = meta.get('zh_query') or ''
+    en_label = 'PubMed' if meta.get('mode') == 'pharma' else 'OpenAlex'
     if zh_expr:
         print(f'  中文检索式：{zh_expr[:66]}{'…' if len(zh_expr) > 66 else ''}')
     yr = meta.get('years', 10)
@@ -467,10 +648,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--input', required=True, help='search-results-*.json')
     parser.add_argument('--outdir', default=None)
+    parser.add_argument('--summary-file', default=None, help='AI 执笔综述文本文件（有则替代规则聚类综述）')
     args = parser.parse_args()
     data = json.loads(Path(args.input).read_text(encoding='utf-8'))
     zh, en = data.get('zh_papers', []), data.get('en_papers', [])
-    meta = {'mode': data.get('mode', ''), 'duration': '?', 'en_query': '',
+    ai_summary = ''
+    if args.summary_file:
+        from pathlib import Path as _P
+        ai_summary = _P(args.summary_file).read_text(encoding='utf-8').strip()
+    meta = {'mode': data.get('mode', ''), 'duration': '?', 'en_query': '', 'ai_summary': ai_summary,
             'wanfang_calls': 0, 'quality_stats': data.get('quality_gate', {}),
             'export_files': {}, 'json_file': args.input}
     out_dir = args.outdir or str(Path(args.input).parent / "exports")
