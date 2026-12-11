@@ -681,7 +681,7 @@ def main():
         zh_papers = search_baidu_100(query)
         if len(zh_papers) < 100:
             need = 100 - len(zh_papers)
-            wanfang_papers = search_wanfang_zh(query, need, expr, years)
+            wanfang_papers = search_wanfang_zh(query, need, zh_query_override, years)
             # 去重合并
             existing_titles = {p['title'] for p in zh_papers}
             wanfang_papers = [p for p in wanfang_papers if p['title'] not in existing_titles]
