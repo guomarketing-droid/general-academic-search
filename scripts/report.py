@@ -96,9 +96,14 @@ TOP_JOURNALS = ('new england journal', 'nejm', 'the lancet', 'lancet', 'jama', '
                  'journal of clinical oncology', 'the lancet. diabetes')
 
 def journal_authority(paper):
-    """期刊权威度：中文核心=1.0；国际顶刊=1.0；PubMed 收录=0.6；其他=0.3"""
-    if paper.get('is_core'):
-        return 1.0
+    """期刊权威度：IF 查表分档（JCR2025 表 22643 刊）优先，未收录走兜底"""
+    try:
+        from if_helper import authority_score
+        s = authority_score(paper.get('venue') or '')
+        if s is not None:
+            return s
+    except Exception:
+        pass
     venue = (paper.get('venue') or '').lower()
     if any(t in venue for t in TOP_JOURNALS):
         return 1.0
@@ -145,6 +150,13 @@ def top_papers(papers, n=5):
             reasons.append('最新研究')
         if p.get('pmid'):
             reasons.append(f"PMID:{p['pmid']}")
+        try:
+            from if_helper import badge
+            _b = badge(p.get('venue') or '')
+            if _b != 'IF未收录':
+                reasons.append(_b)
+        except Exception:
+            pass
         if any(t in (p.get('venue') or '').lower() for t in TOP_JOURNALS):
             reasons.append('国际顶刊')
         scored.append((score, p, '、'.join(reasons) or '主题相关'))
@@ -476,6 +488,27 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
             rr.font.size = Pt(11)
             _cjk(rr, '黑体')
         doc.add_paragraph(f'推荐理由：{reason}（{score} 分）', style='List Bullet')
+        # IF 徽章行（JCR2025 表查得；未收录不显示，绝不编造）
+        try:
+            from if_helper import badge
+            _b = badge(p.get('venue') or '')
+            if _b != 'IF未收录':
+                _bp = doc.add_paragraph()
+                _br = _bp.add_run(_b + '（JCR2025 年度值）')
+                _br.font.size = Pt(9)
+                from docx_benchmark_style import C_ACCENT
+                _br.font.color.rgb = C_ACCENT
+                from docx_benchmark_style import _cjk as _bc
+                _bc(_br)
+        except Exception:
+            pass
+        # 通讯作者行（含单位与邮箱，PubMed 解析所得）
+        if p.get('corr'):
+            _cp = doc.add_paragraph()
+            _cr = _cp.add_run(f"通讯：{p['corr']}" + (f"｜{p['corr_aff']}" if p.get('corr_aff') else '') + (f"｜{p['corr_email']}" if p.get('corr_email') else ''))
+            _cr.font.size = Pt(9)
+            from docx_benchmark_style import _cjk as _bc2
+            _bc2(_cr)
         authors = (p.get('authors') or ['佚名'])[0]
         et_al = ' 等' if len(p.get('authors') or []) > 1 else ''
         meta_line = f'{authors}{et_al}｜{p.get("venue") or "来源未标注"}｜{p.get("year", "")}'
@@ -493,6 +526,12 @@ def generate_report_docx(query, zh_papers, en_papers, meta, out_dir):
             ar = ap.add_run('摘要：' + abstract[:300] + ('…' if len(abstract) > 300 else ''))
             ar.font.size = Pt(9.5)
             _cjk(ar)
+        if meta.get('translations', {}).get(p.get('pmid') or p.get('doi') or ''):
+            _zp = doc.add_paragraph()
+            _zr = _zp.add_run('中文编译：' + meta['translations'][p.get('pmid') or p.get('doi') or ''])
+            _zr.font.size = Pt(9.5)
+            from docx_benchmark_style import _cjk as _bc3
+            _bc3(_zr)
 
     # 六、获取全文（以检索用户为中心）
     section('六、获取全文')
@@ -648,6 +687,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--input', required=True, help='search-results-*.json')
     parser.add_argument('--outdir', default=None)
+    parser.add_argument('--translate', action='store_true', help='TOP5 摘要 LLM 编译式中译')
     parser.add_argument('--summary-file', default=None, help='AI 执笔综述文本文件（有则替代规则聚类综述）')
     args = parser.parse_args()
     data = json.loads(Path(args.input).read_text(encoding='utf-8'))
@@ -656,7 +696,23 @@ if __name__ == "__main__":
     if args.summary_file:
         from pathlib import Path as _P
         ai_summary = _P(args.summary_file).read_text(encoding='utf-8').strip()
-    meta = {'mode': data.get('mode', ''), 'duration': '?', 'en_query': '', 'ai_summary': ai_summary,
+    translations = {}
+    if args.translate:
+        try:
+            import importlib.util as _iu
+            _sp = _iu.spec_from_file_location('th', str(Path(__file__).parent / 'translate_helper.py'))
+            _th = _iu.module_from_spec(_sp); _sp.loader.exec_module(_th)
+            tops_t = top_papers(zh + en, 5)
+            for _s, _p, _r in tops_t:
+                _k = str(_p.get('pmid') or _p.get('doi') or '')[:60]
+                if _p.get('abstract') and _k:
+                    _zh = _th.compile_zh(_p['abstract'], _k)
+                    if _zh:
+                        translations[_k] = _zh
+                        print(f'  译: {_p["title"][:30]} -> {_zh[:24]}...')
+        except Exception as _e:
+            print('翻译跳过:', str(_e)[:60])
+    meta = {'mode': data.get('mode', ''), 'duration': '?', 'en_query': '', 'ai_summary': ai_summary, 'translations': translations,
             'wanfang_calls': 0, 'quality_stats': data.get('quality_gate', {}),
             'export_files': {}, 'json_file': args.input}
     out_dir = args.outdir or str(Path(args.input).parent / "exports")
@@ -666,5 +722,13 @@ if __name__ == "__main__":
     docx_path = generate_report_docx(q, zh, en, meta, out_dir)
     print("报告已生成:")
     print("  docx:", docx_path)
+    try:
+        import importlib.util as _iu2
+        _hp = _iu2.spec_from_file_location('rh', str(Path(__file__).parent / 'report_html.py'))
+        _rh = _iu2.module_from_spec(_hp); _hp.loader.exec_module(_rh)
+        _html_path = _rh.generate_html(q, zh, en, meta, out_dir)
+        print("  html:", _html_path)
+    except Exception as _e:
+        print("  html 跳过:", str(_e)[:60])
     print("  md:  ", md_path)
     print_dialog_summary(q, zh, en, meta, docx_path, md_path)
